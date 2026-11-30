@@ -33,6 +33,7 @@ from PySide6.QtCore import Qt, Slot, Signal
 
 from ..automation.test_runner import TestRunner, TestProgress, TestState
 from ..data.database import Database
+from .ble_mode import SETPOINT_NOTICE, ble_notice, find_group, rename_form_label
 
 
 class PowerBankPanel(QWidget):
@@ -97,7 +98,8 @@ class PowerBankPanel(QWidget):
 
         # Test presets row (at top)
         test_presets_layout = QHBoxLayout()
-        test_presets_layout.addWidget(QLabel("Presets"))
+        self._test_presets_label = QLabel("Presets")
+        test_presets_layout.addWidget(self._test_presets_label)
         self.test_presets_combo = QComboBox()
         test_presets_layout.addWidget(self.test_presets_combo, 1)
         self.test_presets_combo.currentIndexChanged.connect(self._on_test_preset_selected)
@@ -708,6 +710,27 @@ class PowerBankPanel(QWidget):
             self._update_ui_running()
             self.test_started.emit()
 
+    def set_ble_mode(self, enabled: bool) -> None:
+        """Adapt settings to Bluetooth: no type/current, software cutoff and time limit."""
+        self._ble_mode = enabled
+        load_form = self.type_combo.parentWidget().layout()
+        notice = ble_notice(self, SETPOINT_NOTICE)
+        if notice.parent() is None:
+            # Above the load settings group (a wrapped label inside the form gets clipped)
+            config_group = find_group(self, "Test Conditions")
+            config_group.layout().insertWidget(1, notice)
+        notice.setVisible(enabled)
+        # Test presets mainly store type/current, which cannot be set over Bluetooth
+        for w in (self._test_presets_label, self.test_presets_combo,
+                  self.save_test_preset_btn, self.delete_test_preset_btn):
+            w.setVisible(not enabled)
+        load_form.setRowVisible(self.type_combo, not enabled)
+        load_form.setRowVisible(self.value_spin, not enabled)
+        load_form.labelForField(self.cutoff_spin).setText("SW Cutoff" if enabled else "V Cutoff")
+        # Short label: the row is tight (fixed-width group)
+        rename_form_label(self.hours_spin.parentWidget().layout(), ("Time Limit", "SW Time"),
+                          "SW Time" if enabled else "Time Limit")
+
     @Slot()
     def _on_apply_clicked(self) -> None:
         """Handle Apply button click - sends settings to device."""
@@ -944,7 +967,8 @@ class PowerBankPanel(QWidget):
             self.summary_avg_voltage_pct_item.setText("--")
 
         # Avg I % vs set current (only meaningful for CC mode)
-        if current_readings and self.type_combo.currentIndex() == 0:
+        # Not meaningful over Bluetooth: the set current is unknown
+        if current_readings and self.type_combo.currentIndex() == 0 and not getattr(self, "_ble_mode", False):
             set_current = self.value_spin.value()
             if set_current > 0:
                 avg_i = sum(current_readings) / len(current_readings)
@@ -1002,7 +1026,7 @@ class PowerBankPanel(QWidget):
             self.summary_avg_voltage_pct_item.setText(f"{pct:.1f}%")
 
         # Avg I % vs set current (only meaningful for CC mode)
-        if currents and self.type_combo.currentIndex() == 0:
+        if currents and self.type_combo.currentIndex() == 0 and not getattr(self, "_ble_mode", False):
             set_current = self.value_spin.value()
             if set_current > 0:
                 avg_i = sum(currents) / len(currents)
@@ -1364,7 +1388,7 @@ class PowerBankPanel(QWidget):
             "PowerBank",
             safe_manufacturer,
             safe_name,
-            f"{value}{units.get(load_type, '')}",
+            "BLE" if getattr(self, "_ble_mode", False) else f"{value}{units.get(load_type, '')}",
             f"{cutoff}V-cutoff",
             timestamp,
         ]

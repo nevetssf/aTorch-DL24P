@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QProgressBar, QCheckBox, QLineEdit, QTextEdit
 )
 from PySide6.QtCore import Signal, Slot, QTimer, Qt
+from .ble_mode import block_start_if_ble, set_sweep_panel_ble_mode
 
 
 # Chemistry voltage ranges (per cell unless noted)
@@ -784,11 +785,15 @@ class BatteryChargerPanel(QWidget):
         # Update UI based on connection status
         self.set_connected(device is not None)
 
+    def set_ble_mode(self, enabled: bool) -> None:
+        """Bluetooth cannot change the load setpoint, so this test is blocked."""
+        set_sweep_panel_ble_mode(self, enabled)
+
     def _on_start_abort_clicked(self):
         """Handle Start/Abort button click."""
         if self._test_running:
             self._abort_test(reason="Test Aborted by User")
-        else:
+        elif not block_start_if_ble(self):
             self._start_test()
 
     def _start_test(self):

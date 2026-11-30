@@ -25,10 +25,11 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon,
     QGroupBox,
 )
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal, Slot, QThread
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal, Slot, QThread, QEventLoop
 from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QIcon
 
 from ..protocol.device import Device, USBHIDDevice, DeviceError
+from ..protocol.ble_device import BLEDevice
 from ..protocol.atorch_protocol import DeviceStatus
 from .control_panel import ConnectionType
 from ..data.database import Database
@@ -65,6 +66,7 @@ class MainWindow(QMainWindow):
     test_progress = Signal(TestProgress)
     debug_message = Signal(str, str, bytes)  # event_type, message, data
     error_occurred = Signal(str)  # error message
+    ble_link_changed = Signal(bool)  # Bluetooth link lost (False) / restored (True)
     prepare_needed = Signal()  # device needs USB prepare (no response detected)
 
     DEBUG_LOG_FILE = str(Path(__file__).resolve().parent.parent.parent / "debug.log")
@@ -99,6 +101,7 @@ class MainWindow(QMainWindow):
         self.device = None  # Created on connect based on type
         self._serial_device = Device()  # Serial device instance
         self._hid_device = USBHIDDevice() if USBHIDDevice.is_available() else None
+        self._ble_device = BLEDevice() if BLEDevice.is_available() else None
         self.database = Database()
         self.test_runner = None  # Created after device selection
         self._test_viewer_process = None  # Track Test Viewer process
@@ -267,6 +270,16 @@ class MainWindow(QMainWindow):
             if hasattr(panel, 'set_inputs_enabled'):
                 panel.set_inputs_enabled(True)
 
+        # Bluetooth: mode buttons and sweep-test tabs stay unavailable
+        if self.control_panel.connection_type == ConnectionType.BLE:
+            for btn in (self.control_panel.cc_btn, self.control_panel.cp_btn,
+                        self.control_panel.cv_btn, self.control_panel.cr_btn):
+                btn.setEnabled(False)
+            for panel in (self.battery_load_panel, self.charger_panel, self.battery_charger_panel):
+                idx = self.bottom_tabs.indexOf(panel)
+                if idx >= 0:
+                    self.bottom_tabs.setTabEnabled(idx, False)
+
     def _send_notification(self, title: str, message: str, event: str = "ended") -> str:
         """Send notifications via configured channels (macOS, ntfy, Pushover).
 
@@ -351,6 +364,8 @@ class MainWindow(QMainWindow):
         device.set_debug_callback(self._on_device_debug)
         if hasattr(device, 'set_prepare_callback'):
             device.set_prepare_callback(self._on_prepare_needed)
+        if hasattr(device, 'set_connection_callback'):
+            device.set_connection_callback(self.ble_link_changed.emit)
 
     def _create_ui(self) -> None:
         """Create the main UI layout."""
@@ -547,10 +562,12 @@ class MainWindow(QMainWindow):
         self.connection_changed.connect(self._update_ui_connection)
         self.test_progress.connect(self.battery_capacity_panel.update_progress)
         self.error_occurred.connect(self._show_error_message)
+        self.ble_link_changed.connect(self._on_ble_link_changed)
         self.prepare_needed.connect(self._run_usb_prepare)
 
         # Connect control panel signals
         self.control_panel.connect_requested.connect(self._connect_device)
+        self.control_panel.connection_type_changed.connect(self._on_connection_type_changed)
         self.control_panel.disconnect_requested.connect(self._disconnect_device)
         self.status_panel.logging_toggled.connect(self._toggle_logging)
         self.status_panel.sample_time_changed.connect(self._set_sample_interval)
@@ -747,6 +764,33 @@ class MainWindow(QMainWindow):
         folder_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(data_dir))))
         self.statusbar.addPermanentWidget(folder_btn)
 
+    @Slot(str)
+    def _on_connection_type_changed(self, connection_type: str) -> None:
+        """Adapt test panels to what the selected transport can control."""
+        is_ble = connection_type == ConnectionType.BLE
+        for panel in (self.battery_capacity_panel, self.battery_load_panel, self.charger_panel,
+                      self.battery_charger_panel, self.power_bank_panel):
+            if hasattr(panel, "set_ble_mode"):
+                panel.set_ble_mode(is_ble)
+        self.status_panel.set_ble_mode(is_ble)
+        self.plot_panel.set_ble_mode(is_ble)
+
+        # Sweep tests need setpoint control, which Bluetooth does not offer
+        sweep_panels = (self.battery_load_panel, self.charger_panel, self.battery_charger_panel)
+        if is_ble and self.bottom_tabs.currentWidget() in sweep_panels:
+            self.bottom_tabs.setCurrentWidget(self.battery_capacity_panel)
+        if not hasattr(self, "_sweep_tab_tooltips"):
+            self._sweep_tab_tooltips = {}
+        for panel in sweep_panels:
+            idx = self.bottom_tabs.indexOf(panel)
+            if idx < 0:
+                continue
+            self._sweep_tab_tooltips.setdefault(panel, self.bottom_tabs.tabToolTip(idx))
+            self.bottom_tabs.setTabEnabled(idx, not is_ble)
+            self.bottom_tabs.setTabToolTip(
+                idx, "Not available over Bluetooth (needs USB HID)" if is_ble
+                else self._sweep_tab_tooltips[panel])
+
     @Slot()
     @Slot(str)
     def _connect_device(self, connection_type = None) -> None:
@@ -770,6 +814,14 @@ class MainWindow(QMainWindow):
                     )
                     return
                 self.device = self._hid_device
+            elif connection_type == ConnectionType.BLE:
+                if self._ble_device is None:
+                    QMessageBox.warning(
+                        self, "Connection Error",
+                        "Bluetooth LE support not available. Install bleak: pip install bleak"
+                    )
+                    return
+                self.device = self._ble_device
             else:
                 self.device = self._serial_device
 
@@ -779,8 +831,11 @@ class MainWindow(QMainWindow):
             # Update control panel's device reference
             self.control_panel.device = self.device
 
-            # Connect
-            self.device.connect(port)
+            # Connect (Bluetooth can take many seconds: keep the GUI responsive meanwhile)
+            if isinstance(self.device, BLEDevice):
+                self._connect_ble_responsive(port)
+            else:
+                self.device.connect(port)
 
             # Create/update test runner with connected device
             self.test_runner = TestRunner(self.device, self.database)
@@ -798,8 +853,16 @@ class MainWindow(QMainWindow):
             self.connection_changed.emit(True)
             # Update main group title with device name
             self._update_main_group_title()
-            conn_type_str = "USB HID" if connection_type == ConnectionType.USB_HID else "Serial"
-            self.statusbar.showMessage(f"Connected ({conn_type_str}) — trying to communicate with device...")
+            conn_type_str = {
+                ConnectionType.USB_HID: "USB HID",
+                ConnectionType.BLE: "Bluetooth LE",
+            }.get(connection_type, "Serial")
+            if connection_type == ConnectionType.BLE:
+                self.statusbar.showMessage(
+                    "Connected (Bluetooth LE) — set current/mode on the device; "
+                    "cutoff/time limit enforced by the app")
+            else:
+                self.statusbar.showMessage(f"Connected ({conn_type_str}) — trying to communicate with device...")
             self._awaiting_first_status = True
         except DeviceError as e:
             QMessageBox.warning(self, "Connection Error", str(e))
@@ -989,6 +1052,7 @@ class MainWindow(QMainWindow):
             self._current_session = None
 
         self._test_logging = True
+        self._test_over_ble = self._is_ble()  # transport the test runs on (used when saving)
         self._logging_start_time = datetime.now()
         self._current_session = TestSession(
             name=name,
@@ -1197,6 +1261,10 @@ class MainWindow(QMainWindow):
         Returns:
             Path to saved file, or None if failed
         """
+        # Use the transport the test ran on, not the one selected now
+        if getattr(self, "_test_over_ble", self._is_ble()):
+            test_config = self._ble_test_config(test_config, readings)
+
         # Ensure .json extension
         if not filename.endswith('.json'):
             filename += '.json'
@@ -2204,7 +2272,10 @@ class MainWindow(QMainWindow):
                 self._start_delay_timer.stop()
                 self._start_delay_timer.deleteLater()
                 self._start_delay_timer = None
-            # Stop request - save data and turn off logging
+            # Stop request - turn off the load, save data and turn off logging
+            if self.device and self.device.is_connected:
+                self.device.turn_off()
+                self.control_panel.power_switch.setChecked(False)
             num_readings = len(self._accumulated_readings)
             saved_path = None
             if self._test_logging:
@@ -2304,8 +2375,8 @@ class MainWindow(QMainWindow):
                 self._start_delay_timer.timeout.connect(self._on_start_delay_tick)
                 self._start_delay_timer.start(1000)
                 self.statusbar.showMessage(
-                    f"Test started: {mode_names[discharge_type]} {mode_str}, cutoff {voltage_cutoff}V "
-                    f"(load on in {start_delay}s)"
+                    f"Test started: {self._setpoint_text(mode_names[discharge_type], mode_str)}, "
+                    f"{self._cutoff_text(voltage_cutoff)} (load on in {start_delay}s)"
                 )
             else:
                 # No delay — turn on load immediately
@@ -2315,7 +2386,8 @@ class MainWindow(QMainWindow):
                 import time as _time
                 self._logging_started_at = _time.time()
                 self.statusbar.showMessage(
-                    f"Test started: {mode_names[discharge_type]} {mode_str}, cutoff {voltage_cutoff}V"
+                    f"Test started: {self._setpoint_text(mode_names[discharge_type], mode_str)}, "
+                    f"{self._cutoff_text(voltage_cutoff)}"
                 )
 
             # Send "started" notification
@@ -3179,14 +3251,13 @@ class MainWindow(QMainWindow):
         self.device.set_voltage_cutoff(voltage_cutoff)
         self.control_panel.cutoff_spin.setValue(voltage_cutoff)
 
-        # Set discharge time on device if duration specified
-        if duration_s > 0:
-            hours = duration_s // 3600
-            minutes = (duration_s % 3600) // 60
-            self.control_panel.discharge_hours_spin.setValue(hours)
-            self.control_panel.discharge_mins_spin.setValue(minutes)
-            if hasattr(self.device, 'set_discharge_time'):
-                self.device.set_discharge_time(hours, minutes)
+        # Always send discharge time (0h 0m clears a limit left over from an earlier test)
+        hours = duration_s // 3600 if duration_s > 0 else 0
+        minutes = (duration_s % 3600) // 60 if duration_s > 0 else 0
+        self.control_panel.discharge_hours_spin.setValue(hours)
+        self.control_panel.discharge_mins_spin.setValue(minutes)
+        if hasattr(self.device, 'set_discharge_time'):
+            self.device.set_discharge_time(hours, minutes)
 
         # Configure plot for time vs voltage
         self.plot_panel.x_axis_combo.setCurrentText("Time")
@@ -3218,11 +3289,12 @@ class MainWindow(QMainWindow):
                 self._pb_start_delay_timer.timeout.connect(self._on_pb_start_delay_tick)
                 self._pb_start_delay_timer.start(1000)
                 self.statusbar.showMessage(
-                    f"Power Bank Capacity test: {load_type} {value_str} — starting in {start_delay} seconds"
+                    f"Power Bank Capacity test: {self._setpoint_text(load_type, value_str)} — "
+                    f"starting in {start_delay} seconds"
                 )
             else:
                 self.statusbar.showMessage(
-                    f"Power Bank Capacity test started: {load_type} {value_str}"
+                    f"Power Bank Capacity test started: {self._setpoint_text(load_type, value_str)}"
                 )
 
             # Send "started" notification
@@ -3428,6 +3500,83 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "Export Error", f"Failed to export CSV: {e}")
 
+    def _connect_ble_responsive(self, address: str) -> None:
+        """Run BLEDevice.connect() in a worker thread while the GUI keeps running.
+
+        Callers (Connect button, auto-connect on test start) still get a synchronous
+        result; a nested event loop processes GUI events until the connect finishes.
+        """
+        import threading
+        from PySide6.QtWidgets import QApplication
+
+        result = {}
+        done = threading.Event()
+
+        def worker():
+            try:
+                self.device.connect(address)
+            except Exception as e:  # re-raised on the GUI thread
+                result["error"] = e
+            finally:
+                done.set()
+
+        self.control_panel.connect_btn.setEnabled(False)
+        self.statusbar.showMessage("Connecting via Bluetooth...")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        loop = QEventLoop()
+        timer = QTimer()
+        timer.timeout.connect(lambda: done.is_set() and loop.quit())
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+            timer.start(50)
+            loop.exec()
+        finally:
+            timer.stop()
+            QApplication.restoreOverrideCursor()
+            self.control_panel.connect_btn.setEnabled(True)
+        if "error" in result:
+            raise result["error"]
+
+    def _is_ble(self) -> bool:
+        return isinstance(self.device, BLEDevice)
+
+    @staticmethod
+    def _ble_test_config(test_config: dict, readings: list) -> dict:
+        """Describe a Bluetooth test honestly in the saved config.
+
+        The setpoint cannot be set or read over Bluetooth, so the hidden panel
+        value is replaced by the measured average current while the load was on.
+        """
+        cfg = dict(test_config)
+        currents = [r.current_a for r in readings if getattr(r, "current_a", 0) > 0.005]
+        avg_current = round(sum(currents) / len(currents), 3) if currents else 0.0
+        for key in ("discharge_type", "load_type"):
+            if key in cfg:
+                cfg[key] = "Current"
+        for key in ("discharge_type_index", "load_type_index"):
+            if key in cfg:
+                cfg[key] = 0
+        cfg["value"] = avg_current
+        if "value_unit" in cfg:
+            cfg["value_unit"] = "A"
+        cfg["connection"] = "bluetooth"
+        cfg["setpoint_source"] = "device (not settable over Bluetooth); value = measured average current"
+        cfg["cutoff_source"] = "software (app, 0.1 V resolution)"
+        return cfg
+
+    def _setpoint_text(self, mode_name: str, value_str: str) -> str:
+        """Describe the load setpoint for status messages.
+
+        Over Bluetooth the setpoint cannot be set, so the test runs at whatever
+        is configured on the device; do not echo the (hidden) panel value.
+        """
+        if self._is_ble():
+            return "setpoint from device"
+        return f"{mode_name} {value_str}"
+
+    def _cutoff_text(self, voltage_cutoff: float) -> str:
+        return f"{'SW cutoff' if self._is_ble() else 'cutoff'} {voltage_cutoff}V"
+
     @Slot(int, float, float, int)
     def _on_apply_settings(self, discharge_type: int, value: float, voltage_cutoff: float, duration_s: int) -> None:
         """Apply test configuration settings to the device without starting a test.
@@ -3478,7 +3627,7 @@ class MainWindow(QMainWindow):
             self.control_panel.discharge_mins_spin.setValue(minutes)
             if hasattr(self.device, 'set_discharge_time'):
                 self.device.set_discharge_time(hours, minutes)
-            time_str = f", time limit {hours}h {minutes}m"
+            time_str = f", {'SW ' if self._is_ble() else ''}time limit {hours}h {minutes}m"
         else:
             self.control_panel.discharge_hours_spin.setValue(0)
             self.control_panel.discharge_mins_spin.setValue(0)
@@ -3486,7 +3635,9 @@ class MainWindow(QMainWindow):
                 self.device.set_discharge_time(0, 0)
             time_str = ""
 
-        self.statusbar.showMessage(f"Applied: {mode_names[discharge_type]} {mode_str}, cutoff {voltage_cutoff}V{time_str}")
+        self.statusbar.showMessage(
+            f"Applied: {self._setpoint_text(mode_names[discharge_type], mode_str)}, "
+            f"{self._cutoff_text(voltage_cutoff)}{time_str}")
 
     def _on_device_status(self, status: DeviceStatus) -> None:
         """Handle device status update (called from device thread).
@@ -3708,6 +3859,25 @@ class MainWindow(QMainWindow):
             "Click Connect to try again manually."
         )
 
+    @Slot(bool)
+    def _on_ble_link_changed(self, connected: bool) -> None:
+        """Bluetooth link dropped or came back (BLEDevice reconnects on its own)."""
+        if connected:
+            self.statusbar.showMessage("Bluetooth reconnected - software cutoff/time limit active again")
+            # Same channel as the "connection lost" notice, so whoever got that one gets this too
+            self._send_notification("Load Test Bench", "Bluetooth connection restored.", event="aborted")
+            return
+        test_running = self._test_logging
+        msg = ("Bluetooth connection lost. The load may still be ON and the software "
+               "cutoff/time limit is NOT active until the app reconnects (retrying every few seconds). "
+               "Only the cutoff set on the device itself protects the battery now.")
+        self.statusbar.showMessage("Bluetooth connection lost - reconnecting... (load may still be ON)")
+        self._send_notification("Load Test Bench", msg, event="aborted")
+        if test_running:
+            box = QMessageBox(QMessageBox.Warning, "Bluetooth connection lost", msg, QMessageBox.Ok, self)
+            box.setModal(False)
+            box.show()
+
     @Slot(str)
     def _show_error_message(self, message: str) -> None:
         """Show error message in status bar (runs on main thread)."""
@@ -3750,10 +3920,16 @@ class MainWindow(QMainWindow):
         # Show "Communication established" on first successful response after connect
         if self._awaiting_first_status:
             self._awaiting_first_status = False
-            conn_type_str = "USB HID" if isinstance(self.device, USBHIDDevice) else "Serial"
-            self.statusbar.showMessage(
-                f"Communication established ({conn_type_str}) — {status.voltage_v:.2f}V"
-            )
+            if isinstance(self.device, BLEDevice):
+                self.statusbar.showMessage(
+                    f"Communication established (Bluetooth LE) — {status.voltage_v:.1f}V; "
+                    "set current/mode on the device, cutoff/time limit enforced by the app"
+                )
+            else:
+                conn_type_str = "USB HID" if isinstance(self.device, USBHIDDevice) else "Serial"
+                self.statusbar.showMessage(
+                    f"Communication established ({conn_type_str}) — {status.voltage_v:.2f}V"
+                )
 
         # Log data first (before UI update) if enabled
         if self._logging_active and self._current_session:

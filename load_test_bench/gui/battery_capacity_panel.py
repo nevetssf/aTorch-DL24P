@@ -34,6 +34,7 @@ from PySide6.QtCore import Qt, Slot, Signal, QTimer
 from ..automation.test_runner import TestRunner, TestProgress, TestState
 from ..data.database import Database
 from .battery_info_widget import BatteryInfoWidget
+from .ble_mode import SETPOINT_NOTICE, ble_notice
 
 
 class BatteryCapacityPanel(QWidget):
@@ -102,7 +103,8 @@ class BatteryCapacityPanel(QWidget):
 
         # Test presets row (at top)
         test_presets_layout = QHBoxLayout()
-        test_presets_layout.addWidget(QLabel("Presets"))
+        self._test_presets_label = QLabel("Presets")
+        test_presets_layout.addWidget(self._test_presets_label)
         self.test_presets_combo = QComboBox()
         self.test_presets_combo.setToolTip("Load saved test configuration presets")
         test_presets_layout.addWidget(self.test_presets_combo, 1)
@@ -124,10 +126,12 @@ class BatteryCapacityPanel(QWidget):
         params_panel = QGroupBox()
         params_panel_layout = QVBoxLayout(params_panel)
         params_panel_layout.setContentsMargins(6, 6, 6, 6)
+        params_panel_layout.addWidget(ble_notice(self, SETPOINT_NOTICE))
 
         # Discharge type selection
         type_layout = QHBoxLayout()
-        type_layout.addWidget(QLabel("Discharge Type"))
+        self._type_label = QLabel("Discharge Type")
+        type_layout.addWidget(self._type_label)
         self.type_combo = QComboBox()
         self.type_combo.addItems(["Current", "Resistance"])
         self.type_combo.setToolTip("Current = Constant Current (CC)\nResistance = Constant Resistance (CR)")
@@ -529,7 +533,8 @@ class BatteryCapacityPanel(QWidget):
         is_li_ion = info.get("technology") == "Li-Ion"
         has_capacity = info.get("nominal_capacity_mah", 0) > 0
         is_cc_mode = self.type_combo.currentIndex() == 0
-        visible = is_cc_mode
+        # Hidden over Bluetooth together with the current row (current cannot be set)
+        visible = is_cc_mode and not getattr(self, "_ble_mode", False)
         enabled = is_li_ion and has_capacity and is_cc_mode
         self.c2_btn.setVisible(visible)
         self.c5_btn.setVisible(visible)
@@ -593,6 +598,24 @@ class BatteryCapacityPanel(QWidget):
             # Then start test (turns on load and starts logging)
             self.start_test_requested.emit(discharge_type, value, cutoff, duration)
             self._update_ui_running()
+
+    def set_ble_mode(self, enabled: bool) -> None:
+        """Adapt settings to Bluetooth: no type/current, software cutoff and time limit."""
+        self._ble_mode = enabled
+        self._ble_notice.setVisible(enabled)
+        # Test presets mainly store type/current, which cannot be set over Bluetooth
+        for w in (self._test_presets_label, self.test_presets_combo,
+                  self.save_test_preset_btn, self.delete_test_preset_btn):
+            w.setVisible(not enabled)
+        self._type_label.setVisible(not enabled)
+        self.type_combo.setVisible(not enabled)
+        self.params_form.setRowVisible(self.value_label, not enabled)
+        self._update_c_rate_buttons()
+        self.params_form.labelForField(self.cutoff_spin).setText("SW Cutoff" if enabled else "Cutoff")
+        self.time_limit_group.setTitle("SW Time Limit" if enabled else "Time Limit")
+        self.apply_btn.setToolTip(
+            "Apply cutoff and time limit (enforced by the app over Bluetooth)" if enabled
+            else "Apply test settings to device without starting test")
 
     @Slot()
     def _on_apply_clicked(self) -> None:
@@ -1327,8 +1350,9 @@ class BatteryCapacityPanel(QWidget):
             "BatteryCapacity",
             safe_manufacturer,
             safe_battery_name,
-            type_names[discharge_type],
-            f"{value}{type_units[discharge_type]}",
+            # Over Bluetooth the setpoint is whatever is set on the device
+            *(["BLE"] if getattr(self, "_ble_mode", False)
+              else [type_names[discharge_type], f"{value}{type_units[discharge_type]}"]),
             f"{cutoff}V-cutoff",
             timestamp,
         ]
