@@ -52,9 +52,10 @@ pytest -v
 
 ### Device Communication (`load_test_bench/protocol/`)
 
-Two device classes with identical APIs:
-- `Device` - Serial communication (Bluetooth, legacy)
+Device classes with identical APIs:
+- `Device` - Serial communication (legacy, unused)
 - `USBHIDDevice` - USB HID communication (primary, VID=0x0483, PID=0x5750)
+- `BLEDevice` (`ble_device.py`) - Bluetooth LE via `bleak` (limited, see "Protocol Differences" below)
 
 Both use a polling thread that queries the device every 500ms for:
 1. Counters (sub-cmd 0x05) - voltage, current, capacity, temperature, load state
@@ -356,11 +357,19 @@ When debugging device communication issues:
 - Uses custom HID protocol with `55 05` header
 - Polling every 500ms for counters (0x05) and live data (0x03)
 
-**Bluetooth/Serial** (not working - see TODO.md):
-- Tested both Atorch (`FF 55` header) and PX100 (`B1 B2` header) protocols
-- Device connects but never responds to any commands or queries
-- Likely uses proprietary protocol only supported by official app
-- **Recommendation**: Use USB HID instead (fully functional)
+**Bluetooth** (`BLEDevice`, limited - the firmware offers no more):
+- Two modules: `DL24_BLE` (BLE, service FFE0, char FFE1 notify+write) and `DL24_SPP` (classic SPP, PIN 1234). Both carry the same generic Atorch meter protocol as the official "E-test" phone app; the app only uses BLE.
+- Device pushes a 36-byte DC report `FF 55 01 02 ...` every second (BLE: split over 2 notifications), parsed by `AtorchProtocol.parse_dc_report()`: V /10 (0.1 V resolution!), I mA, capacity x10 mAh, energy x10 Wh, temperature, hours only. No set value, cutoff, mode or load state.
+- Commands (`MeterCommand`): `FF 55 11 02 <cmd> 00 <3-byte value> <sum(bytes 2..8) ^ 0x44>` - 0x01/0x02/0x03 reset Wh/Ah/time, 0x21 backlight, 0x22 price, 0x31-0x34 buttons Setup/OK/+/-.
+- No set-current/cutoff/mode/on-off command. Load on/off = short press of OK/Start (0x32, toggles). Load state is inferred: current > 5 mA = on, voltage without current = off, no voltage = unknown (last state kept, no toggle when unknown). A toggle is verified after 3 s; all decisions run on the BLE event-loop thread. Long press cannot be emulated (each command = short press).
+- The backlight command 0x21 is ignored by the DL24P (verified), so no device setting is changeable over BLE.
+- On unexpected link loss `BLEDevice` reconnects every 5 s and reports via `set_connection_callback()`; MainWindow warns (status bar, notification, dialog during a test). Until reconnected only the device's own cutoff protects the battery.
+- R Load over BLE = V/I computed by `BLEDevice`; R Battery, external temperature and fan are not available (shown as n/a, greyed out in plot). Saved test config records `connection: bluetooth` and the measured average current instead of the hidden setpoint (`MainWindow._ble_test_config`).
+- Voltage cutoff is enforced in software by `BLEDevice.set_voltage_cutoff()`: load is switched off after 2 consecutive reports below the cutoff (may trigger up to ~0.1 V early due to resolution; only works while the app is connected). `set_discharge_time()` is likewise a software time limit counted from load-on.
+- GUI in BLE mode (`gui/ble_mode.py`, `set_ble_mode()` on each test panel, driven by `ControlPanel.connection_type_changed`): mode/setpoint widgets are hidden, cutoff and time limit are labelled "SW ...". Sweep tests (Battery Load, Charger Load, Battery Charger Output) need setpoint control: their tabs are disabled in BLE mode (`MainWindow._on_connection_type_changed`), and their Start is additionally blocked.
+- HID `55 05` queries get no answer over BLE or SPP. The vendor PC software is HID-only.
+- Only one BLE connection at a time: the phone app must be disconnected.
+- **Recommendation**: USB HID for tests; Bluetooth for basic monitoring and load on/off.
 
 ## External Resources
 

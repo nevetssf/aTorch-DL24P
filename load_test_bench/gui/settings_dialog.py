@@ -29,6 +29,7 @@ from PySide6.QtCore import Qt, QTimer
 from ..config import get_data_dir, set_data_dir, get_default_data_dir
 from ..alerts.notifier import Notifier
 from ..alerts.conditions import VoltageAlert, TemperatureAlert
+from ..protocol.ble_device import BLEDevice
 from ..data.database import Database
 
 
@@ -735,6 +736,7 @@ class DeviceSettingsDialog(QDialog):
         display_layout.addLayout(timeout_layout)
 
         layout.addWidget(display_group)
+        self._display_group = display_group
 
         # Factory Reset group
         reset_group = QGroupBox("Factory Reset")
@@ -746,11 +748,29 @@ class DeviceSettingsDialog(QDialog):
         reset_layout.addWidget(self.restore_defaults_btn)
 
         layout.addWidget(reset_group)
+        self._reset_group = reset_group
+
+        if isinstance(self.device, BLEDevice):
+            self._adapt_for_bluetooth(layout)
 
         # Close button
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.close)
         layout.addWidget(close_btn)
+
+    def _adapt_for_bluetooth(self, layout) -> None:
+        """No device setting can be changed over Bluetooth.
+
+        The DL24P ignores the backlight command of the phone app (verified on
+        hardware), and brightness / factory reset exist only over USB HID.
+        """
+        self._display_group.setVisible(False)
+        self._reset_group.setVisible(False)
+        note = QLabel("Bluetooth: display settings and factory reset are only available "
+                      "over USB HID. Counters can be cleared with Clear in Live Readings.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #E0A030; font-style: italic;")
+        layout.insertWidget(layout.indexOf(self._reset_group), note)
 
     def _on_brightness_label_update(self, value: int) -> None:
         """Update brightness label while dragging."""

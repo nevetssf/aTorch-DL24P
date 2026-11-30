@@ -1,5 +1,6 @@
 """Device control panel widget."""
 
+import threading
 from typing import Optional
 from PySide6.QtWidgets import (
     QWidget,
@@ -110,6 +111,7 @@ class ToggleSwitch(QWidget):
         painter.end()
 
 from ..protocol.device import Device, USBHIDDevice, PortType
+from ..protocol.ble_device import BLEDevice
 from ..protocol.atorch_protocol import DeviceStatus
 from ..automation.test_runner import TestRunner
 
@@ -120,12 +122,15 @@ class ConnectionType:
     SERIAL_BT = "serial_bt"
     SERIAL_ALL = "serial_all"
     USB_HID = "usb_hid"
+    BLE = "ble"
 
 
 class ControlPanel(QWidget):
     """Panel for device connection and control."""
 
     connect_requested = Signal(str)  # connection_type
+    connection_type_changed = Signal(str)  # connection_type
+    _ble_scan_finished = Signal(int, list)  # (scan id, devices) from the scan thread
     disconnect_requested = Signal()
 
     def __init__(self, device: Device, test_runner: TestRunner):
@@ -200,8 +205,11 @@ class ControlPanel(QWidget):
         type_layout.addWidget(self.usb_hid_radio)
 
         self.bt_radio = QRadioButton("Bluetooth")
-        self.bt_radio.setToolTip("Bluetooth not supported (protocol unknown)")
-        self.bt_radio.setEnabled(False)  # Disabled until protocol is reverse-engineered
+        self.bt_radio.setToolTip(
+            "Bluetooth LE (DL24_BLE). Limited: low-resolution V/I/Ah readings and load on/off.\n"
+            "Current and mode must be set on the device; cutoff and time limit are enforced by the app."
+        )
+        self.bt_radio.setEnabled(BLEDevice.is_available())
         type_layout.addWidget(self.bt_radio)
 
         type_layout.addStretch()
@@ -334,8 +342,36 @@ class ControlPanel(QWidget):
         power_layout.addStretch()
         control_layout.addLayout(power_layout)
 
+        # Front-panel keys (Bluetooth only): emulate short presses of the device buttons
+        self.device_keys_widget = QWidget()
+        keys_layout = QHBoxLayout(self.device_keys_widget)
+        keys_layout.setContentsMargins(0, 0, 0, 0)
+        self.device_keys_label = QLabel("Keys")
+        self.device_keys_label.setToolTip(
+            "Press the device's front-panel buttons over Bluetooth (short press only).\n"
+            "Use Setup to move the cursor, +/- to change the digit, OK to confirm.\n"
+            "Outside the settings, OK starts/stops the load."
+        )
+        keys_layout.addWidget(self.device_keys_label)
+        self.device_key_btns = {}
+        for key, text, tip in (
+            ("setup", "Setup", "Setup button: move the cursor between digits"),
+            ("minus", "\u2212", "Minus button"),
+            ("plus", "+", "Plus button"),
+            ("ok", "OK", "OK/Start button: confirm; toggles the load outside the settings"),
+        ):
+            btn = QPushButton(text)
+            btn.setToolTip(tip)
+            btn.setEnabled(False)
+            btn.clicked.connect(lambda _=False, k=key: self._on_device_key(k))
+            keys_layout.addWidget(btn)
+            self.device_key_btns[key] = btn
+        self.device_keys_widget.setVisible(False)
+        control_layout.addWidget(self.device_keys_widget)
+
         # Separator
         line1 = QFrame()
+        self._setpoint_separator = line1
         line1.setFrameShape(QFrame.HLine)
         line1.setFrameShadow(QFrame.Sunken)
         control_layout.addWidget(line1)
@@ -514,13 +550,17 @@ class ControlPanel(QWidget):
         control_layout.addLayout(discharge_layout)
 
         layout.addWidget(self.control_group)
+        self._update_controls_for_connection_type()
 
         # Spacer
         layout.addStretch()
 
         # Connect radio button signals (after all widgets created)
-        self.usb_hid_radio.toggled.connect(self._on_type_changed)
-        self.bt_radio.toggled.connect(self._on_type_changed)
+        # React only to the button that became checked (one switch emits two toggled signals)
+        self.usb_hid_radio.toggled.connect(lambda checked: checked and self._on_type_changed())
+        self.bt_radio.toggled.connect(lambda checked: checked and self._on_type_changed())
+        self._ble_scan_id = 0
+        self._ble_scan_finished.connect(self._on_ble_scan_finished)
 
         # Set default selection (triggers refresh)
         self.usb_hid_radio.setChecked(True)
@@ -539,7 +579,7 @@ class ControlPanel(QWidget):
         self.port_combo.setEnabled(not connected)
         self.refresh_btn.setEnabled(not connected)
         self.usb_hid_radio.setEnabled(not connected)
-        # bt_radio stays disabled - Bluetooth protocol not yet supported
+        self.bt_radio.setEnabled(not connected and BLEDevice.is_available())
         self.connect_btn.setEnabled(not connected)
         self.disconnect_btn.setEnabled(connected)
         self.reset_connection_btn.setEnabled(connected)
@@ -553,14 +593,18 @@ class ControlPanel(QWidget):
         # Load on/off controls
         self.load_label.setEnabled(connected)
         self.power_switch.setEnabled(connected)
+        for btn in self.device_key_btns.values():
+            btn.setEnabled(connected)
         self.power_label_off.setEnabled(connected)
         self.power_label_on.setEnabled(connected)
 
-        # Mode buttons
-        self.cc_btn.setEnabled(connected)
-        self.cv_btn.setEnabled(connected)
-        self.cp_btn.setEnabled(connected)
-        self.cr_btn.setEnabled(connected)
+        # Mode buttons (not settable over Bluetooth)
+        is_ble = self._connection_type == ConnectionType.BLE
+        can_configure = connected and not is_ble
+        self.cc_btn.setEnabled(can_configure)
+        self.cv_btn.setEnabled(can_configure)
+        self.cp_btn.setEnabled(can_configure)
+        self.cr_btn.setEnabled(can_configure)
 
         # Mode-specific controls will be enabled by _update_mode_controls()
         # Initialize all labels and controls to disabled, then enable based on current mode
@@ -583,16 +627,19 @@ class ControlPanel(QWidget):
 
         # Voltage cutoff
         is_usb_hid = self._connection_type == ConnectionType.USB_HID
+        # (over Bluetooth the cutoff is enforced in software by BLEDevice)
         self.cutoff_label.setEnabled(connected)
         self.cutoff_spin.setEnabled(connected)
         self.set_cutoff_btn.setEnabled(connected)
-        self.set_cutoff_btn.setToolTip("")
+        self.set_cutoff_btn.setToolTip(
+            "Bluetooth: enforced by the app (0.1 V resolution), not by the device" if is_ble else "")
 
-        # Discharge time (USB HID only)
-        self.time_limit_label.setEnabled(connected and is_usb_hid)
-        self.discharge_hours_spin.setEnabled(connected and is_usb_hid)
-        self.discharge_mins_spin.setEnabled(connected and is_usb_hid)
-        self.set_discharge_btn.setEnabled(connected and is_usb_hid)
+        # Discharge time (USB HID on the device, Bluetooth in software)
+        time_limit_ok = connected and (is_usb_hid or is_ble)
+        self.time_limit_label.setEnabled(time_limit_ok)
+        self.discharge_hours_spin.setEnabled(time_limit_ok)
+        self.discharge_mins_spin.setEnabled(time_limit_ok)
+        self.set_discharge_btn.setEnabled(time_limit_ok)
 
         # Update mode-specific controls (enables current/power/voltage/resistance based on mode)
         if connected:
@@ -716,19 +763,86 @@ class ControlPanel(QWidget):
         #             self.discharge_mins_spin.blockSignals(False)
         pass
 
+    @Slot(int, list)
+    def _on_ble_scan_finished(self, scan_id: int, devices: list) -> None:
+        """Fill the port list with BLE scan results (main thread)."""
+        if scan_id != self._ble_scan_id or self._connection_type != ConnectionType.BLE:
+            return  # stale scan (type changed or a newer scan started)
+        self.port_combo.clear()
+        for dev in devices:
+            self.port_combo.addItem(f"{dev['name']} ({dev['address']})", dev['address'])
+        if not devices:
+            self.port_combo.addItem("No DL24 BLE device found (phone app connected?)", "")
+        self.port_combo.setCurrentIndex(0)
+        if not self._connected:
+            self.refresh_btn.setEnabled(True)
+            self.connect_btn.setEnabled(True)
+
+    def _on_device_key(self, key: str) -> None:
+        """Emulate a front-panel button press (Bluetooth only)."""
+        if self.device and self.device.is_connected and hasattr(self.device, "press_button"):
+            self.device.press_button(key)
+
     def _on_type_changed(self) -> None:
         """Handle connection type radio button change."""
         if self.usb_hid_radio.isChecked():
             self._connection_type = ConnectionType.USB_HID
         elif self.bt_radio.isChecked():
-            self._connection_type = ConnectionType.SERIAL_BT
+            self._connection_type = ConnectionType.BLE
         else:
             self._connection_type = ConnectionType.USB_HID
+        self._update_controls_for_connection_type()
+        self.connection_type_changed.emit(self._connection_type)
         self._refresh_ports()
+
+    def _update_controls_for_connection_type(self) -> None:
+        """Hide controls the transport cannot apply.
+
+        Over Bluetooth the device accepts no mode or setpoint commands, so those
+        rows are hidden; voltage cutoff and time limit stay, enforced by the app.
+        """
+        is_ble = self._connection_type == ConnectionType.BLE
+        device_only_widgets = [
+            self.cc_btn, self.cp_btn, self.cv_btn, self.cr_btn,
+            self._setpoint_separator,
+            self.current_label, self.current_spin, self.set_current_btn,
+            self.power_label, self.power_spin, self.set_power_btn,
+            self.voltage_label, self.voltage_spin, self.set_voltage_btn,
+            self.resistance_label, self.resistance_spin, self.set_resistance_btn,
+        ]
+        for i in range(self.preset_btns.count()):
+            widget = self.preset_btns.itemAt(i).widget()
+            if widget:
+                device_only_widgets.append(widget)
+        for widget in device_only_widgets:
+            widget.setVisible(not is_ble)
+        self.device_keys_widget.setVisible(is_ble)
+
+        if is_ble:
+            self.cutoff_label.setText("SW Cutoff")
+            self.cutoff_label.setToolTip(
+                "Software voltage cutoff: the app switches the load off when the measured\n"
+                "voltage drops below this value (0.1 V resolution, only while connected).\n"
+                "Current and mode must be set on the device itself."
+            )
+            self.time_limit_label.setText("SW Time Limit")
+            self.time_limit_label.setToolTip(
+                "Software time limit: the app switches the load off after this time\n"
+                "(counted from load on, only while connected)."
+            )
+        else:
+            self.cutoff_label.setText("V Cutoff")
+            self.cutoff_label.setToolTip("")
+            self.time_limit_label.setText("Time Limit")
+            self.time_limit_label.setToolTip("")
 
     def _refresh_ports(self) -> None:
         """Refresh the list of available ports/devices."""
         self.port_combo.clear()
+        if not self._connected:
+            # A BLE scan disables these until it finishes; any other refresh re-enables them
+            self.refresh_btn.setEnabled(True)
+            self.connect_btn.setEnabled(True)
 
         dl24_index = -1  # Track first port with "DL24" in name
 
@@ -756,6 +870,18 @@ class ControlPanel(QWidget):
                     self.port_combo.setCurrentIndex(0)
             else:
                 self.port_combo.addItem("hidapi not installed", "")
+        elif self._connection_type == ConnectionType.BLE:
+            # Scan for DL24_BLE devices in a background thread (takes a few seconds)
+            self._ble_scan_id += 1
+            scan_id = self._ble_scan_id
+            self.port_combo.addItem("Scanning for DL24 BLE devices...", "")
+            self.refresh_btn.setEnabled(False)
+            self.connect_btn.setEnabled(False)
+
+            def scan():
+                self._ble_scan_finished.emit(scan_id, BLEDevice.list_devices())
+
+            threading.Thread(target=scan, daemon=True).start()
         else:
             # List serial ports (Bluetooth)
             port_type = None
@@ -939,6 +1065,8 @@ class ControlPanel(QWidget):
         """Enable/disable setting controls based on current mode."""
         if not self._connected:
             return
+        if self._connection_type == ConnectionType.BLE:
+            return  # Setpoints cannot be changed over Bluetooth
 
         mode = self._current_mode
         # CC=0: Current enabled

@@ -31,6 +31,23 @@ class Command(IntEnum):
     SET_BACKLIGHT = 0x07
 
 
+class MeterCommand(IntEnum):
+    """Command codes actually understood by the DL24P Bluetooth module.
+
+    Taken from the official "E-test" Android app (com.tang.etest.e_test) and
+    verified on hardware over BLE. Frame: FF 55 11 02 <cmd> 00 <3-byte value BE> <checksum>.
+    """
+    RESET_ENERGY = 0x01    # Wh (and the app's CO2 / bill counters)
+    RESET_CAPACITY = 0x02  # Ah
+    RESET_TIME = 0x03
+    SET_BACKLIGHT = 0x21   # 0 = always dark, 1-59 s timeout, 60 = always on
+    SET_PRICE = 0x22       # electricity price x100
+    BUTTON_SETUP = 0x31
+    BUTTON_OK = 0x32       # OK/Start: short press toggles the load on/off
+    BUTTON_PLUS = 0x33
+    BUTTON_MINUS = 0x34
+
+
 @dataclass
 class DeviceStatus:
     """Parsed device status from DL24P."""
@@ -266,6 +283,49 @@ class AtorchProtocol:
             overvoltage=overvoltage,
             overtemperature=overtemperature,
             fan_speed_rpm=fan_rpm,
+        )
+
+    @classmethod
+    def parse_dc_report(cls, data: bytes) -> Optional[DeviceStatus]:
+        """Parse the 36-byte DC report pushed by the Bluetooth module (BLE/SPP).
+
+        Layout (big-endian), as decoded by the official E-test app:
+          4-6 voltage /10 V, 7-9 current /1000 A, 10-12 capacity /100 Ah,
+          13-16 energy /100 kWh, 17-19 price /100, 24-25 temperature degC,
+          26-27 hours (minutes/seconds are not reported), 30 backlight setting.
+        The last byte is not a checksum (it stays constant while data changes).
+        Load state is not reported; it is derived from the current.
+        """
+        if len(data) < cls.STATUS_LENGTH or data[0:2] != cls.HEADER:
+            return None
+        if data[2] != MessageType.STATUS or data[3] != DeviceType.DC_LOAD:
+            return None
+
+        def u(start: int, end: int) -> int:
+            return int.from_bytes(data[start:end], "big")
+
+        voltage = u(4, 7) / 10.0
+        current = u(7, 10) / 1000.0
+        temp_c = u(24, 26)
+        return DeviceStatus(
+            voltage_v=voltage,
+            current_a=current,
+            power_w=voltage * current,
+            energy_wh=u(13, 17) * 10.0,
+            capacity_mah=u(10, 13) * 10.0,
+            mosfet_temp_c=temp_c,
+            mosfet_temp_f=round(temp_c * 1.8 + 32),
+            ext_temp_c=0,
+            ext_temp_f=0,
+            hours=u(26, 28),
+            minutes=0,
+            seconds=0,
+            load_on=current > 0.005,
+            ureg=False,
+            overcurrent=False,
+            overvoltage=False,
+            overtemperature=False,
+            fan_speed_rpm=0,
         )
 
     @classmethod
