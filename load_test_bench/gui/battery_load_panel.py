@@ -1,7 +1,10 @@
 """Battery Load test panel for stepped load testing."""
 
+import html
 import json
+import math
 import time
+from typing import Optional
 from pathlib import Path
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QGroupBox, QFormLayout,
@@ -9,9 +12,43 @@ from PySide6.QtWidgets import (
     QMessageBox, QProgressBar, QCheckBox, QLineEdit, QTableWidget, QTableWidgetItem, QHeaderView
 )
 from PySide6.QtCore import Signal, Slot, QTimer, Qt
+from PySide6.QtGui import QColor
 
-from .battery_info_widget import BatteryInfoWidget
+from ..data.models import active_seconds
+from ..automation.resistance_probe import predict_sweep_voltage
+from ..automation.cutoff_check import check_cutoff
+from ..automation.c_rate_check import check_c_rate
+from ..automation.plausibility import capacity_for_limits
+from ..automation.resistance_rating import rate_resistance, current_levels, step_resistances, OK, WARNING, BAD
+
+from .battery_info_widget import (
+    BatteryInfoWidget, DEFAULT_PRESET_FILES, USER_PRESETS_CATEGORY, preset_names,
+)
 from .ble_mode import block_start_if_ble, set_sweep_panel_ble_mode
+from .cutoff_warning import confirm_balanced, confirm_c_rate, confirm_cr_current, confirm_cutoff
+from ..automation.c_rate_check import MAX_C_RATE_SHORT_TEST
+
+
+def _format_duration(seconds: float) -> str:
+    """Compact run time for the narrow summary table, e.g. "49s", "2m 05s", "1h 02m"."""
+    seconds = max(0, int(seconds))
+    h, m, s = seconds // 3600, (seconds % 3600) // 60, seconds % 60
+    if h:
+        return f"{h}h {m:02d}m"
+    if m:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def _format_range(min_val: float, max_val: float, unit: str) -> str:
+    """Compact load range, e.g. "1–5 A", "0.02–0.04 A"."""
+    return f"{min_val:g}–{max_val:g} {unit}".strip()
+
+
+def _wrapped_tooltip(text: str, width: int = 360) -> str:
+    """Rich-text tooltip that wraps at the given width (plain-text tooltips do not wrap)."""
+    body = html.escape(text).replace("\n", "<br>")
+    return f"<table width='{width}'><tr><td>{body}</td></tr></table>"
 
 
 class BatteryLoadPanel(QWidget):
@@ -28,8 +65,19 @@ class BatteryLoadPanel(QWidget):
         super().__init__()
 
         # Load default battery presets from resources
-        self._camera_battery_presets = self._load_presets_file("battery_capacity/presets_camera.json")
-        self._household_battery_presets = self._load_presets_file("battery_capacity/presets_household.json")
+        # Default battery presets by category
+        self._default_battery_presets = {
+            category: self._load_presets_file(path) for category, path in DEFAULT_PRESET_FILES
+        }
+
+        # Callable returning the live battery voltage (or None), set by MainWindow
+        self.live_voltage_provider = None
+
+        self._ocv_v = None
+        self._probe_done = True  # Set False when a test starts
+
+        # True when the last test ran all steps, False when it was aborted, None if unknown
+        self.last_test_completed = None
 
         # Load default test presets
         self._default_test_presets = self._load_presets_file("battery_load/presets_test.json")
@@ -161,7 +209,7 @@ class BatteryLoadPanel(QWidget):
         layout.addWidget(conditions_group)
 
         # Middle: Battery Info (reusable widget)
-        self.battery_info_widget = BatteryInfoWidget("Battery Info", 350)
+        self.battery_info_widget = BatteryInfoWidget("Battery Info", 430)
         layout.addWidget(self.battery_info_widget)
 
         # Right: Test Control
@@ -198,8 +246,13 @@ class BatteryLoadPanel(QWidget):
         summary_layout = QVBoxLayout(summary_group)
         summary_layout.setContentsMargins(6, 0, 6, 6)
 
-        self.summary_table = QTableWidget(1, 5)
-        self.summary_table.setHorizontalHeaderLabels(["Run Time", "Load Type", "Load Range", "Resistance", "R²"])
+        self.summary_table = QTableWidget(1, 6)
+        # Short headers (the panel is narrow); full meaning in the tooltips
+        self.summary_table.setHorizontalHeaderLabels(["Time", "Type", "Range", "R", "R²", "Rating"])
+        for col, tip in enumerate(["Run time (load on)", "Load type", "Load range",
+                                   "Resistance of battery and leads (V-I fit)",
+                                   "Fit quality of the V-I line", "Battery resistance rating"]):
+            self.summary_table.horizontalHeaderItem(col).setToolTip(tip)
         self.summary_table.verticalHeader().setVisible(False)
         self.summary_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.summary_table.setSelectionMode(QTableWidget.NoSelection)
@@ -208,7 +261,7 @@ class BatteryLoadPanel(QWidget):
 
         # Set all columns to stretch equally
         header = self.summary_table.horizontalHeader()
-        for col in range(5):
+        for col in range(6):
             header.setSectionResizeMode(col, QHeaderView.Stretch)
 
         # Make the single row taller
@@ -220,11 +273,12 @@ class BatteryLoadPanel(QWidget):
         self.summary_loadrange_item = QTableWidgetItem("--")
         self.summary_resistance_item = QTableWidgetItem("--")
         self.summary_rsquared_item = QTableWidgetItem("--")
+        self.summary_rating_item = QTableWidgetItem("--")
 
         # Center align all values
         for item in [self.summary_runtime_item, self.summary_loadtype_item,
                      self.summary_loadrange_item, self.summary_resistance_item,
-                     self.summary_rsquared_item]:
+                     self.summary_rsquared_item, self.summary_rating_item]:
             item.setTextAlignment(Qt.AlignCenter)
 
         self.summary_table.setItem(0, 0, self.summary_runtime_item)
@@ -232,6 +286,7 @@ class BatteryLoadPanel(QWidget):
         self.summary_table.setItem(0, 2, self.summary_loadrange_item)
         self.summary_table.setItem(0, 3, self.summary_resistance_item)
         self.summary_table.setItem(0, 4, self.summary_rsquared_item)
+        self.summary_table.setItem(0, 5, self.summary_rating_item)
 
         # Set fixed height to prevent scrolling
         table_height = self.summary_table.horizontalHeader().height() + self.summary_table.rowHeight(0) + 2
@@ -324,36 +379,13 @@ class BatteryLoadPanel(QWidget):
         return {}
 
     def _load_battery_presets_list(self):
-        """Load battery presets into the combo box."""
-        combo = self.battery_info_widget.presets_combo
-        combo.clear()
-        combo.addItem("")  # Empty option
-
-        # Add Camera Presets section
-        if self._camera_battery_presets:
-            combo.addItem("─── Camera Batteries ───")
-            combo.model().item(combo.count() - 1).setEnabled(False)  # Make separator unselectable
-            for name in sorted(self._camera_battery_presets.keys()):
-                combo.addItem(name)
-
-        # Add Household Presets section
-        if self._household_battery_presets:
-            combo.addItem("─── Household Batteries ───")
-            combo.model().item(combo.count() - 1).setEnabled(False)
-            for name in sorted(self._household_battery_presets.keys()):
-                combo.addItem(name)
-
-        # Add User Presets section
+        """Load battery presets into the category and preset combo boxes."""
+        groups = [(cat, preset_names(cat, presets)) for cat, presets in self._default_battery_presets.items()]
         user_presets = []
         if self._battery_presets_dir.exists():
-            for preset_file in sorted(self._battery_presets_dir.glob("*.json")):
-                user_presets.append(preset_file.stem)
-
-        if user_presets:
-            combo.addItem("─── My Batteries ───")
-            combo.model().item(combo.count() - 1).setEnabled(False)
-            for name in user_presets:
-                combo.addItem(name)
+            user_presets = [f.stem for f in sorted(self._battery_presets_dir.glob("*.json"))]
+        groups.append((USER_PRESETS_CATEGORY, user_presets))
+        self.battery_info_widget.set_preset_groups(groups)
 
     def _on_battery_preset_selected(self, index: int):
         """Handle battery preset selection."""
@@ -374,12 +406,9 @@ class BatteryLoadPanel(QWidget):
         self.battery_info_widget.delete_preset_btn.setEnabled(preset_file.exists())
 
         # Load preset data
-        preset_data = None
-        if preset_name in self._camera_battery_presets:
-            preset_data = self._camera_battery_presets[preset_name]
-        elif preset_name in self._household_battery_presets:
-            preset_data = self._household_battery_presets[preset_name]
-        elif preset_file.exists():
+        preset_data = next((presets[preset_name] for presets in self._default_battery_presets.values()
+                            if preset_name in presets), None)
+        if preset_data is None and preset_file.exists():
             try:
                 with open(preset_file, 'r') as f:
                     preset_data = json.load(f)
@@ -425,9 +454,7 @@ class BatteryLoadPanel(QWidget):
                 json.dump(data, f, indent=2)
             self._load_battery_presets_list()
             # Select the newly saved preset
-            index = self.battery_info_widget.presets_combo.findText(safe_name)
-            if index >= 0:
-                self.battery_info_widget.presets_combo.setCurrentIndex(index)
+            self.battery_info_widget.select_preset(safe_name, notify=True)
             # Emit signal so other panels can reload their preset lists
             self.battery_info_widget.preset_list_changed.emit()
         except Exception as e:
@@ -636,6 +663,21 @@ class BatteryLoadPanel(QWidget):
         if num_divisions < 1:
             QMessageBox.warning(self, "Invalid Parameters", "Divisions must be at least 1.")
             return
+        if load_type == "Current" and not confirm_c_rate(
+                self, max_val, self.get_battery_info(), MAX_C_RATE_SHORT_TEST):
+            return
+        # Constant resistance: the lowest resistance draws the highest current
+        if load_type == "Resistance" and not confirm_cr_current(
+                self, min_val, self.get_battery_info(), MAX_C_RATE_SHORT_TEST, self.live_voltage_provider):
+            return
+        if not confirm_cutoff(self, self.v_cutoff_spin, self.get_battery_info(), self.live_voltage_provider):
+            return
+        if not confirm_balanced(self, self.get_battery_info(), self.live_voltage_provider):
+            return
+        v_cutoff = self.v_cutoff_spin.value()
+
+        self.last_test_completed = None
+        self._run_started = False  # Set when the load is switched on (continue_after_init)
 
         # Store parameters for continuation after main_window delay
         self._pending_load_type = load_type
@@ -664,6 +706,24 @@ class BatteryLoadPanel(QWidget):
         dwell_time = self._pending_dwell_time
         v_cutoff = self._pending_v_cutoff
 
+        # Cutoff check again with the live voltage: at Start the device may not have
+        # been connected, so a mistyped Rated Voltage could not be caught then
+        info = self.get_battery_info()
+        live = self.live_voltage_provider() if self.live_voltage_provider else None
+        cutoff_warning = check_cutoff(v_cutoff, info.get("technology", ""), info.get("rated_voltage") or 0, live)
+        message = cutoff_warning.message if cutoff_warning else None
+        if message is None and load_type == "Resistance" and live:
+            # Constant resistance: the current depends on the real voltage, known only now
+            c_warning = check_c_rate(live / min_val, capacity_for_limits(info), MAX_C_RATE_SHORT_TEST,
+                                     info.get("max_discharge_a"))
+            if c_warning:
+                message = c_warning.message + f"\n\n(Constant resistance {min_val:g} Ω at the measured {live:.2f} V.)"
+        if message is not None:
+            self._finish_test("Stopped: not safe")
+            QMessageBox.critical(self, "Test Not Safe",
+                                 message + "\n\nThe test was stopped before the load was switched on.")
+            return
+
         # Calculate actual number of steps (divisions + 1)
         self._total_steps = num_divisions + 1
         self._step_size = (max_val - min_val) / num_divisions
@@ -687,6 +747,12 @@ class BatteryLoadPanel(QWidget):
             elif load_type == "Resistance":
                 self._device.set_resistance(min_val)  # Ohms
 
+            # Open-circuit voltage before the load is switched on (for the resistance probe)
+            self._ocv_v = self._current_ocv()
+            self._probe_done = self._ocv_v is None
+            if self._probe_done:
+                print("Battery Load: no open-circuit voltage, cutoff prediction not available")
+
             # Turn on load
             self._device.turn_on()
 
@@ -709,15 +775,17 @@ class BatteryLoadPanel(QWidget):
         self.status_label.setStyleSheet("color: orange; font-weight: bold;")
         self.progress_bar.setValue(0)
         self._test_start_time = time.time()
+        self._run_started = True
 
         # Clear test summary
         self.summary_runtime_item.setText("--")
         self.summary_loadtype_item.setText(load_type)
         unit_map = {"Current": "A", "Resistance": "Ω"}
         unit = unit_map.get(load_type, "")
-        self.summary_loadrange_item.setText(f"{min_val:.3f}-{max_val:.3f} {unit}")
+        self.summary_loadrange_item.setText(_format_range(min_val, max_val, unit))
         self.summary_resistance_item.setText("--")
         self.summary_rsquared_item.setText("--")
+        self._set_rating(None)
 
         # Start timer for first dwell period
         self._test_timer.start(dwell_time * 1000)  # Convert seconds to milliseconds
@@ -750,6 +818,13 @@ class BatteryLoadPanel(QWidget):
         if not self._device or not self._device.is_connected:
             QMessageBox.critical(self, "Connection Lost", "Device disconnected during test.")
             self._abort_test()
+            return
+
+        # Will the highest step stay above the cutoff? Checked after every step: an aged
+        # cell's resistance can grow with the current.
+        last_step = self._current_step + 1 >= self._total_steps
+        if (not last_step and not self._probe_done and self.load_type_combo.currentText() == "Current"
+                and self._stop_if_cutoff_unreachable()):
             return
 
         # Move to next step
@@ -787,6 +862,48 @@ class BatteryLoadPanel(QWidget):
         dwell_time = self.dwell_time_spin.value()
         self._test_timer.start(dwell_time * 1000)
 
+    def _current_ocv(self) -> Optional[float]:
+        """Open-circuit voltage from the latest status, if it was polled with the load off.
+
+        The start delay after auto-connect normally provides one; without it the
+        cutoff prediction is skipped for this test (no waiting here: a nested
+        wait would let Abort/Start or the load-off detection interleave).
+        """
+        status = self._device.last_status if self._device else None
+        if status is None or getattr(status, "load_on", False):
+            return None
+        # The live voltage provider also rejects stale readings (e.g. another battery)
+        voltage = self.live_voltage_provider() if self.live_voltage_provider else status.voltage_v
+        if voltage is None or not math.isfinite(voltage) or voltage <= 0:
+            return None
+        return voltage
+
+    def _stop_if_cutoff_unreachable(self) -> bool:
+        """Stop the test if the highest current would pull the voltage below the cutoff.
+
+        The resistance of battery plus leads is estimated from the open-circuit
+        voltage and the voltage at the end of the step that just finished. If
+        the voltage drop is still too small or the prediction is fine, the check
+        is repeated after the next step. Returns True if the test was stopped.
+        """
+        status = self._device.last_status if self._device else None
+        if not status or not self._ocv_v:
+            return False
+        prediction = predict_sweep_voltage(
+            self._ocv_v, status.voltage_v, status.current_a, self.max_spin.value(), self.v_cutoff_spin.value())
+        if prediction is None or prediction.reaches_max:
+            return False  # Unusable yet, or fine so far: check again after the next step
+
+        self._test_timer.stop()
+        try:
+            self._device.turn_off()
+        except Exception as e:
+            print(f"Error turning off load: {e}")
+        self.status_label.setText("Stopped: cutoff would be reached")
+        self._finish_test("Stopped: cutoff would be reached")
+        QMessageBox.warning(self, "Test Stopped", prediction.message)
+        return True
+
     def _update_test_time(self):
         """Update the time label."""
         elapsed = time.time() - self._test_start_time
@@ -798,15 +915,18 @@ class BatteryLoadPanel(QWidget):
     def _update_runtime_summary(self):
         """Update the runtime field in the test summary during a running test."""
         elapsed = time.time() - self._test_start_time
-        hours = int(elapsed // 3600)
-        minutes = int((elapsed % 3600) // 60)
-        seconds = int(elapsed % 60)
-        self.summary_runtime_item.setText(f"{hours}h {minutes}m {seconds}s")
+        self.summary_runtime_item.setText(_format_duration(elapsed))
 
     def _finish_test(self, status: str = "Test Complete"):
         """Clean up when test completes."""
+        self.last_test_completed = status == "Test Complete"
+
         # Emit signal that test is stopping (triggers auto-save in main window)
+        runtime_before = self.summary_runtime_item.text()
         self.test_stopped.emit()
+        if self.summary_runtime_item.text() == runtime_before and getattr(self, "_run_started", False):
+            # MainWindow did not update the summary (e.g. logging was off): fall back
+            self._update_runtime_summary()
 
         # Turn off load
         if self._device:
@@ -829,7 +949,8 @@ class BatteryLoadPanel(QWidget):
 
         self.progress_bar.setValue(100)
         self._update_test_time()
-        self._update_runtime_summary()
+        # Run Time in the summary was already set from the load-on time by MainWindow
+        # (test_stopped above); do not overwrite it with wall-clock time here
 
     def _restore_normal_status(self):
         """Restore status label to normal state based on connection."""
@@ -858,9 +979,9 @@ class BatteryLoadPanel(QWidget):
 
     def set_connected(self, connected: bool):
         """Update UI based on connection status."""
-        # Start button always enabled (auto-connect handles connection)
-        # Only disable when test is running
-        self.start_btn.setEnabled(not self._test_running)
+        # Start button always enabled: auto-connect handles the connection, and
+        # while a test runs it is the Abort button
+        self.start_btn.setEnabled(True)
         if not connected:
             self.status_label.setText("Not Connected")
             self.status_label.setStyleSheet("color: red;")
@@ -1024,6 +1145,7 @@ class BatteryLoadPanel(QWidget):
         """Save current settings to file."""
         battery_info = self.battery_info_widget.get_battery_info()
         battery_info["preset"] = self.battery_info_widget.presets_combo.currentText()
+        battery_info["preset_category"] = self.battery_info_widget.category_combo.currentText()
 
         settings = {
             "test_config": {
@@ -1091,11 +1213,9 @@ class BatteryLoadPanel(QWidget):
             if battery_info:
                 # First restore battery preset selection (before setting values)
                 if "preset" in battery_info and battery_info["preset"]:
-                    index = self.battery_info_widget.presets_combo.findText(battery_info["preset"])
-                    if index >= 0:
-                        self.battery_info_widget.presets_combo.blockSignals(True)
-                        self.battery_info_widget.presets_combo.setCurrentIndex(index)
-                        self.battery_info_widget.presets_combo.blockSignals(False)
+                    self.battery_info_widget.select_preset(battery_info["preset"])
+                elif battery_info.get("preset_category"):
+                    self.battery_info_widget.clear_preset(battery_info["preset_category"])
 
                 # Then set the battery info values
                 self.battery_info_widget.set_battery_info(battery_info)
@@ -1133,7 +1253,10 @@ class BatteryLoadPanel(QWidget):
         return self.battery_info_widget.get_battery_info()
 
     def update_test_summary(self, runtime_s: int, load_type: str, min_val: float, max_val: float,
-                           resistance_ohm: float = None, r_squared: float = None):
+                           resistance_ohm: float = None, r_squared: float = None,
+                           max_voltage_v: float = None, battery_info: dict = None,
+                           completed: bool = None, max_current_a: float = None,
+                           levels: int = None, steps: list = None):
         """Update the test summary table with results.
 
         Args:
@@ -1143,12 +1266,15 @@ class BatteryLoadPanel(QWidget):
             max_val: Maximum load value
             resistance_ohm: Calculated battery resistance (optional)
             r_squared: R-squared value of fit (optional)
+            max_voltage_v: Highest measured voltage, to sanity-check battery info (optional)
+            battery_info: Battery info of the test; defaults to the panel's fields
+            completed: Whether the test ran all steps (None = unknown)
+            max_current_a: Highest measured current; a sweep that never got near
+                max_val (aborted, voltage cutoff) is treated as not completed
+            levels: Distinct current levels measured (see current_levels)
+            steps: Resistance of each step against the open-circuit voltage (see step_resistances)
         """
-        # Format runtime
-        hours = int(runtime_s // 3600)
-        minutes = int((runtime_s % 3600) // 60)
-        seconds = int(runtime_s % 60)
-        runtime_str = f"{hours}h {minutes}m {seconds}s"
+        runtime_str = _format_duration(runtime_s)
         self.summary_runtime_item.setText(runtime_str)
 
         # Load type
@@ -1157,7 +1283,7 @@ class BatteryLoadPanel(QWidget):
         # Load range with units
         unit_map = {"Current": "A", "Resistance": "Ω"}
         unit = unit_map.get(load_type, "")
-        load_range_str = f"{min_val:.3f}-{max_val:.3f} {unit}"
+        load_range_str = _format_range(min_val, max_val, unit)
         self.summary_loadrange_item.setText(load_range_str)
 
         # Resistance
@@ -1171,6 +1297,41 @@ class BatteryLoadPanel(QWidget):
             self.summary_rsquared_item.setText(f"{r_squared:.4f}")
         else:
             self.summary_rsquared_item.setText("--")
+
+        # Rating (only meaningful for complete current sweeps of a battery)
+        reached_max = max_current_a is None or not max_val or max_current_a >= 0.9 * max_val
+        if load_type == "Current" and (completed is False or not reached_max):
+            self._set_rating(None)
+            self.summary_rating_item.setToolTip("No rating: the test did not run all steps")
+        elif load_type == "Current":
+            info = battery_info if battery_info is not None else self.get_battery_info()
+            self._set_rating(rate_resistance(
+                resistance_ohm, r_squared,
+                technology=info.get("technology", ""),
+                rated_voltage_v=info.get("rated_voltage") or 0,
+                max_voltage_v=max_voltage_v,
+                nominal_capacity_mah=info.get("nominal_capacity_mah") or info.get("nominal_capacity"),
+                levels=levels,
+                protected=bool(info.get("protected", False)),
+                steps=steps,
+            ))
+        else:
+            self._set_rating(None)
+
+    _RATING_COLORS = {OK: "#2e7d32", WARNING: "#f9a825", BAD: "#c62828"}
+
+    def _set_rating(self, rating) -> None:
+        """Show a resistance rating (or clear it) in the summary table."""
+        item = self.summary_rating_item
+        color = self._RATING_COLORS.get(rating.level) if rating else None
+        item.setText(rating.label if rating else "--")
+        item.setToolTip(_wrapped_tooltip(rating.details) if rating else "")
+        if color:
+            item.setBackground(QColor(color))
+            item.setForeground(QColor("black" if rating.level == WARNING else "white"))
+        else:
+            item.setData(Qt.BackgroundRole, None)
+            item.setData(Qt.ForegroundRole, None)
 
     def _update_summary_from_loaded_data(self, data: dict, file_path: str):
         """Calculate and update Test Summary from loaded JSON data.
@@ -1229,8 +1390,8 @@ class BatteryLoadPanel(QWidget):
 
             # Update Test Summary table
             runtime_s = summary.get("total_runtime_seconds", 0)
-            if not runtime_s and readings:
-                runtime_s = int(readings[-1].get("runtime_s", 0))
+            if (not runtime_s or runtime_s < 0) and readings:
+                runtime_s = active_seconds(readings)
 
             self.update_test_summary(
                 runtime_s=runtime_s,
@@ -1238,7 +1399,13 @@ class BatteryLoadPanel(QWidget):
                 min_val=test_config.get("min", 0),
                 max_val=test_config.get("max", 0),
                 resistance_ohm=resistance_ohm,
-                r_squared=r_squared
+                r_squared=r_squared,
+                max_voltage_v=max((r.get("voltage_v") for r in readings if r.get("voltage_v")), default=None),
+                battery_info=data.get("battery_info", {}),
+                completed=summary.get("completed"),
+                max_current_a=max((r.get("current_a") or 0 for r in readings), default=None),
+                levels=current_levels(r.get("current_a") for r in readings),
+                steps=step_resistances((r.get("current_a"), r.get("voltage_v")) for r in readings),
             )
         except Exception as e:
             print(f"Warning: Could not update Test Summary: {e}")

@@ -294,12 +294,32 @@ def _on_settings_changed(self):
 
 ## Preset Organization
 
-Default presets in `resources/battery_capacity/`:
-- `presets_camera.json` - Camera batteries (Canon, Leica, Lumix, Nikon, etc.)
-- `presets_household.json` - Household batteries (Eneloop NiMH, Imuto Li-Ion)
-- `presets_test.json` - Test configuration presets (CC, CP, CR modes)
+Default battery presets in `resources/battery_capacity/`, shown in Battery Info as a category combo plus a preset combo (`DEFAULT_PRESET_FILES` in `gui/battery_info_widget.py`; user presets form the "My batteries" category):
+- `presets_camera.json` - Camera: camera batteries (Canon, Leica, Lumix, Nikon, etc.)
+- `presets_cylindrical.json` - Cylindrical: 18650/21700/14500/16340/18350/26650 Li-ion and LiFePO4 cells
+- `presets_household.json` - AA/AAA/9V: Eneloop NiMH, Imuto 1.5 V Li-Ion, 9V NiMH
+- `presets_pouch.json` - LiPo pouch: sizes by code (e.g. 503450 = 5.0 x 34 x 50 mm), ordered by capacity
+- `presets_rc_lipo.json` - RC LiPo: 2S-4S packs, `max_discharge_a` = C rating x capacity
+- `presets_coin.json` - Coin: LIR2025/2032/2450
+- `presets_lead_acid.json` - Lead acid: 6 V/12 V SLA blocks
+- `presets_test.json` - Battery Capacity test presets (CC, CP, CR modes)
 
-Each battery preset includes `technology` field (Li-Ion, NiMH, LiPo, etc.)
+Battery Load test presets are in `resources/battery_load/presets_test.json` (current/resistance sweeps and "Quick Health" presets from 0.06 A to 5 A, each with at least 3 current levels for a rated fit).
+
+Battery preset fields: `name`, `manufacturer`, `oem_equivalent`, `rated_voltage`, `technology` (Li-Ion, LiPo, LiFePO4, NiMH, NiCd, Lead Acid), `nominal_capacity`, `nominal_energy`, optional `color` (wrap color, also tints the battery icon), `connector` (terminals/connector, e.g. JST-PH 2.0, XT60; free text), `dimensions_mm` (`length`/`width`/`thickness`; cylinders: width = thickness = diameter) `max_discharge_a` (datasheet maximum continuous current) and `protected` (cell with a protection board: the rating allows 50 mΩ for it and, without `max_discharge_a`, the test current is limited to 3 A).
+
+## Safety Checks at Test Start
+
+Battery Load and Battery Capacity check the test against Battery Info before starting (`gui/cutoff_warning.py`):
+- Current: above `max_discharge_a`, or without it above 2C (load sweep) / 1C (capacity test), the test is not started (no override). CR tests use the estimated current V/R.
+- Cutoff: below the per-cell minimum for the pack (cell count from rated voltage or the live voltage) only the suggested cutoff or Cancel is offered.
+- Battery Load current sweeps: after the first step the resistance of battery + leads is estimated; if the highest step would drop below the cutoff, the test is stopped (`automation/resistance_probe.py`).
+
+The Battery Load summary rates the measured resistance per cell (`automation/resistance_rating.py`); the limits include leads and contacts (the DL24P measures 2-wire) and are raised for cells below 1000 mAh. An unreliable fit (R² < 0.98 or fewer than 3 current levels) gives "Inconclusive", unless every step measured against the open-circuit voltage before the load is above the "possibly bad" limit (`step_resistances`).
+
+The "Est." button next to the capacity gives a conservative capacity of a LiPo pouch cell from its dimensions (`estimate_pouch_capacity_mah` in `automation/plausibility.py`, about 70-85 % of a typical cell), for unreadable labels.
+
+Note: the DL24P does not draw current below about 20 mA (a 0.02 A step reads 0 A), so sweep steps should start at 0.03 A.
 
 ## Database Management
 

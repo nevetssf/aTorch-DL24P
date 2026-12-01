@@ -6,6 +6,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+import time
 from typing import Optional
 from PySide6.QtWidgets import (
     QMainWindow,
@@ -33,7 +34,14 @@ from ..protocol.ble_device import BLEDevice
 from ..protocol.atorch_protocol import DeviceStatus
 from .control_panel import ConnectionType
 from ..data.database import Database
-from ..data.models import TestSession, Reading
+from ..data.models import TestSession, Reading, active_seconds
+from ..automation.cutoff_check import check_cutoff
+from ..automation.resistance_rating import current_levels, step_resistances
+from ..automation.c_rate_check import MAX_C_RATE_DISCHARGE, estimated_cr_current, check_c_rate
+from ..automation.plausibility import capacity_for_limits
+
+# A live reading older than this is not used for the safety checks
+LIVE_VOLTAGE_MAX_AGE_S = 3.0
 from ..data.export import export_csv, export_json, export_excel
 from ..automation.test_runner import TestRunner, TestProgress
 from ..config import get_data_dir
@@ -501,6 +509,10 @@ class MainWindow(QMainWindow):
 
         # Auto-refresh history panel when tab is activated
         self.bottom_tabs.currentChanged.connect(self._on_tab_changed)
+
+        # Live voltage for the cutoff sanity check at test start
+        self.battery_capacity_panel.live_voltage_provider = self._live_battery_voltage
+        self.battery_load_panel.live_voltage_provider = self._live_battery_voltage
 
         # Connect automation panel signals
         self.battery_capacity_panel.start_test_requested.connect(self._on_automation_start)
@@ -1248,7 +1260,8 @@ class MainWindow(QMainWindow):
             pass  # Silent fail for background auto-save
 
     def _write_test_json(self, filename: str, test_config: dict, battery_info: dict,
-                         readings: list, test_panel_type: str = "battery_capacity") -> Optional[str]:
+                         readings: list, test_panel_type: str = "battery_capacity",
+                         summary_extra: Optional[dict] = None) -> Optional[str]:
         """Write test data to JSON file (thread-safe, no GUI access).
 
         Args:
@@ -1286,7 +1299,7 @@ class MainWindow(QMainWindow):
                 "total_readings": len(readings_data),
                 "start_time": first_reading["timestamp"],
                 "end_time": final_reading["timestamp"],
-                "total_runtime_seconds": final_reading["runtime_s"] - first_reading["runtime_s"],
+                "total_runtime_seconds": active_seconds(readings_data),
             }
 
             # Add final values for non-battery-charger tests
@@ -1336,6 +1349,8 @@ class MainWindow(QMainWindow):
                     print(f"Warning: Could not calculate battery resistance: {e}")
         else:
             summary = {"total_readings": 0}
+        if summary_extra:
+            summary.update(summary_extra)
 
         test_data = {
             "test_panel_type": test_panel_type,
@@ -1987,8 +2002,8 @@ class MainWindow(QMainWindow):
 
                 # Update Test Summary table
                 runtime_s = summary.get("total_runtime_seconds", 0)
-                if not runtime_s and readings:
-                    runtime_s = int(readings[-1].get("runtime_s", 0))
+                if (not runtime_s or runtime_s < 0) and readings:
+                    runtime_s = active_seconds(readings)
 
                 self.battery_load_panel.update_test_summary(
                     runtime_s=runtime_s,
@@ -1996,7 +2011,13 @@ class MainWindow(QMainWindow):
                     min_val=test_config.get("min", 0),
                     max_val=test_config.get("max", 0),
                     resistance_ohm=resistance_ohm,
-                    r_squared=r_squared
+                    r_squared=r_squared,
+                    max_voltage_v=max((r.get("voltage_v") for r in readings if r.get("voltage_v")), default=None),
+                    battery_info=battery_info,
+                    completed=summary.get("completed"),
+                    max_current_a=max((r.get("current_a") or 0 for r in readings), default=None),
+                    levels=current_levels(r.get("current_a") for r in readings),
+                    steps=step_resistances((r.get("current_a"), r.get("voltage_v")) for r in readings),
                 )
 
             self.statusbar.showMessage(f"Loaded Battery Load test: {Path(file_path).name}")
@@ -2227,15 +2248,13 @@ class MainWindow(QMainWindow):
             self.battery_load_panel.battery_info_widget.set_battery_info(battery_info)
 
             # Also sync the preset dropdown selection
-            preset_name = self.battery_capacity_panel.battery_info_widget.presets_combo.currentText()
+            src_widget = self.battery_capacity_panel.battery_info_widget
+            preset_name = src_widget.presets_combo.currentText()
             if preset_name and not preset_name.startswith("---"):
-                # Find matching preset in battery load panel
-                index = self.battery_load_panel.battery_info_widget.presets_combo.findText(preset_name)
-                if index >= 0:
-                    # Temporarily block signals to avoid triggering another sync
-                    self.battery_load_panel.battery_info_widget.presets_combo.blockSignals(True)
-                    self.battery_load_panel.battery_info_widget.presets_combo.setCurrentIndex(index)
-                    self.battery_load_panel.battery_info_widget.presets_combo.blockSignals(False)
+                self.battery_load_panel.battery_info_widget.select_preset(preset_name)
+            else:
+                # No preset (e.g. only the category was changed): mirror that
+                self.battery_load_panel.battery_info_widget.clear_preset(src_widget.category_combo.currentText())
 
     @Slot()
     def _sync_battery_info_to_capacity(self) -> None:
@@ -2246,15 +2265,13 @@ class MainWindow(QMainWindow):
             self.battery_capacity_panel.set_battery_info(battery_info)
 
             # Also sync the preset dropdown selection
-            preset_name = self.battery_load_panel.battery_info_widget.presets_combo.currentText()
+            src_widget = self.battery_load_panel.battery_info_widget
+            preset_name = src_widget.presets_combo.currentText()
             if preset_name and not preset_name.startswith("---"):
-                # Find matching preset in automation panel
-                index = self.battery_capacity_panel.battery_info_widget.presets_combo.findText(preset_name)
-                if index >= 0:
-                    # Temporarily block signals to avoid triggering another sync
-                    self.battery_capacity_panel.battery_info_widget.presets_combo.blockSignals(True)
-                    self.battery_capacity_panel.battery_info_widget.presets_combo.setCurrentIndex(index)
-                    self.battery_capacity_panel.battery_info_widget.presets_combo.blockSignals(False)
+                self.battery_capacity_panel.battery_info_widget.select_preset(preset_name)
+            else:
+                # No preset (e.g. only the category was changed): mirror that
+                self.battery_capacity_panel.battery_info_widget.clear_preset(src_widget.category_combo.currentText())
 
     @Slot(int, float, float, int)
     def _on_automation_start(self, discharge_type: int, value: float, voltage_cutoff: float, duration_s: int) -> None:
@@ -2380,6 +2397,8 @@ class MainWindow(QMainWindow):
                 )
             else:
                 # No delay — turn on load immediately
+                if not self._capacity_cutoff_still_safe():
+                    return
                 if self.device and self.device.is_connected:
                     self.device.turn_on()
                     self.control_panel.power_switch.setChecked(True)
@@ -2407,6 +2426,8 @@ class MainWindow(QMainWindow):
             self._start_delay_timer.stop()
             self._start_delay_timer.deleteLater()
             self._start_delay_timer = None
+            if not self._capacity_cutoff_still_safe():
+                return
             if self.device and self.device.is_connected:
                 self.device.turn_on()
                 self.control_panel.power_switch.setChecked(True)
@@ -2564,6 +2585,95 @@ class MainWindow(QMainWindow):
             event="started",
         )
 
+    def _update_battery_load_summary(self) -> None:
+        """Fit the logged readings and update the Battery Load Test Summary."""
+        # Calculate resistance before saving/displaying
+        resistance_ohm = None
+        r_squared = None
+        if len(self._accumulated_readings) >= 2:
+            try:
+                import numpy as np
+                # Extract current and voltage data
+                currents = [r.current_a for r in self._accumulated_readings]
+                voltages = [r.voltage_v for r in self._accumulated_readings]
+
+                # Filter out zero current readings
+                valid_points = [(c, v) for c, v in zip(currents, voltages) if c > 0]
+
+                if len(valid_points) >= 2:
+                    currents_filtered = [c for c, v in valid_points]
+                    voltages_filtered = [v for c, v in valid_points]
+
+                    # Linear fit: voltage = intercept + slope * current
+                    coeffs = np.polyfit(currents_filtered, voltages_filtered, 1)
+                    slope = coeffs[0]
+                    resistance_ohm = -slope  # Internal resistance is -slope
+
+                    # Calculate R-squared
+                    voltages_pred = np.polyval(coeffs, currents_filtered)
+                    ss_res = np.sum((np.array(voltages_filtered) - voltages_pred) ** 2)
+                    ss_tot = np.sum((np.array(voltages_filtered) - np.mean(voltages_filtered)) ** 2)
+                    r_squared = 1 - (ss_res / ss_tot) if ss_tot > 0 else 0
+            except Exception as e:
+                print(f"Warning: Could not calculate battery resistance: {e}")
+
+        # Get test parameters
+        test_config = self.battery_load_panel.get_test_config()
+        runtime_s = active_seconds(self._accumulated_readings)
+
+        # Update summary table
+        self.battery_load_panel.update_test_summary(
+            runtime_s=runtime_s,
+            load_type=test_config["load_type"],
+            min_val=test_config["min"],
+            max_val=test_config["max"],
+            resistance_ohm=resistance_ohm,
+            r_squared=r_squared,
+            max_voltage_v=max((r.voltage_v for r in self._accumulated_readings if r.voltage_v), default=None),
+            completed=self.battery_load_panel.last_test_completed,
+            max_current_a=max((r.current_a for r in self._accumulated_readings), default=None),
+            levels=current_levels(r.current_a for r in self._accumulated_readings),
+            steps=step_resistances((r.current_a, r.voltage_v) for r in self._accumulated_readings),
+        )
+
+    def _capacity_cutoff_still_safe(self) -> bool:
+        """Check the capacity test cutoff (and CR current) again with the live voltage, just before load-on.
+
+        At Start the device may not have been connected, so a mistyped Rated
+        Voltage could not be caught then. Stops the test if the cutoff is unsafe.
+        """
+        info = self.battery_capacity_panel.battery_info_widget.get_battery_info()
+        live = self._live_battery_voltage()
+        warning = check_cutoff(self.battery_capacity_panel.cutoff_spin.value(), info.get("technology", ""),
+                               info.get("rated_voltage") or 0, live)
+        message = warning.message if warning else None
+        # Constant resistance: the current depends on the real voltage, known only now
+        panel = self.battery_capacity_panel
+        if message is None and panel.type_combo.currentIndex() == 1 and not getattr(panel, "_ble_mode", False):
+            current = estimated_cr_current(panel.value_spin.value(), live)
+            c_warning = check_c_rate(current, capacity_for_limits(info), MAX_C_RATE_DISCHARGE,
+                                     info.get("max_discharge_a")) if current else None
+            if c_warning:
+                message = c_warning.message + f"\n\n(Constant resistance at the measured {live:.2f} V.)"
+        if message is None:
+            return True
+        self.battery_capacity_panel._update_ui_stopped()
+        if self._test_logging:
+            self._stop_test_logging()
+        self._enable_controls_after_test()
+        QMessageBox.critical(self, "Test Not Safe",
+                             message + "\n\nThe test was stopped before the load was switched on.")
+        return False
+
+    def _live_battery_voltage(self) -> Optional[float]:
+        """Latest measured battery voltage, or None when not connected or the reading is stale."""
+        if self.device is None or not self.device.is_connected:
+            return None
+        if time.time() - getattr(self, "_last_status_at", 0.0) > LIVE_VOLTAGE_MAX_AGE_S:
+            return None  # Old reading (e.g. from before the battery was swapped)
+        status = self.device.last_status
+        return status.voltage_v if status else None
+
     @Slot()
     def _on_battery_load_stop(self) -> None:
         """Handle test stop from battery load panel."""
@@ -2577,49 +2687,7 @@ class MainWindow(QMainWindow):
 
         # Stop logging and save data if auto-save is enabled
         if self._test_logging or self._current_session:
-            # Calculate resistance before saving/displaying
-            resistance_ohm = None
-            r_squared = None
-            if len(self._accumulated_readings) >= 2:
-                try:
-                    import numpy as np
-                    # Extract current and voltage data
-                    currents = [r.current_a for r in self._accumulated_readings]
-                    voltages = [r.voltage_v for r in self._accumulated_readings]
-
-                    # Filter out zero current readings
-                    valid_points = [(c, v) for c, v in zip(currents, voltages) if c > 0]
-
-                    if len(valid_points) >= 2:
-                        currents_filtered = [c for c, v in valid_points]
-                        voltages_filtered = [v for c, v in valid_points]
-
-                        # Linear fit: voltage = intercept + slope * current
-                        coeffs = np.polyfit(currents_filtered, voltages_filtered, 1)
-                        slope = coeffs[0]
-                        resistance_ohm = -slope  # Internal resistance is -slope
-
-                        # Calculate R-squared
-                        voltages_pred = np.polyval(coeffs, currents_filtered)
-                        ss_res = np.sum((np.array(voltages_filtered) - voltages_pred) ** 2)
-                        ss_tot = np.sum((np.array(voltages_filtered) - np.mean(voltages_filtered)) ** 2)
-                        r_squared = 1 - (ss_res / ss_tot) if ss_tot > 0 else 0
-                except Exception as e:
-                    print(f"Warning: Could not calculate battery resistance: {e}")
-
-            # Get test parameters
-            test_config = self.battery_load_panel.get_test_config()
-            runtime_s = int(self._accumulated_readings[-1].runtime_s) if self._accumulated_readings else 0
-
-            # Update summary table
-            self.battery_load_panel.update_test_summary(
-                runtime_s=runtime_s,
-                load_type=test_config["load_type"],
-                min_val=test_config["min"],
-                max_val=test_config["max"],
-                resistance_ohm=resistance_ohm,
-                r_squared=r_squared
-            )
+            self._update_battery_load_summary()
 
             # Save test data to JSON if auto-save is enabled
             if self.battery_load_panel.autosave_checkbox.isChecked():
@@ -2684,9 +2752,11 @@ class MainWindow(QMainWindow):
             if not filename:
                 filename = self.battery_load_panel.generate_test_filename()
 
+        completed = self.battery_load_panel.last_test_completed
         result = self._write_test_json(filename, test_config, battery_info,
                                        list(self._accumulated_readings),
-                                       test_panel_type="battery_load")
+                                       test_panel_type="battery_load",
+                                       summary_extra=None if completed is None else {"completed": completed})
         if result is None:
             self.statusbar.showMessage("Failed to save test data")
         return result
@@ -2799,7 +2869,7 @@ class MainWindow(QMainWindow):
 
         # Get test parameters and update summary table
         test_config = self.charger_panel.get_test_config()
-        runtime_s = int(self._accumulated_readings[-1].runtime_s) if self._accumulated_readings else 0
+        runtime_s = active_seconds(self._accumulated_readings)
 
         self.charger_panel.update_test_summary(
             runtime_s=runtime_s,
@@ -2999,7 +3069,7 @@ class MainWindow(QMainWindow):
             charger_name = self.battery_charger_panel.charger_name_edit.text().strip() or "Device"
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
             num_readings = len(self._accumulated_readings)
-            runtime_s = int(self._accumulated_readings[-1].runtime_s) if self._accumulated_readings else 0
+            runtime_s = active_seconds(self._accumulated_readings)
             h, m, s = runtime_s // 3600, (runtime_s % 3600) // 60, runtime_s % 60
             msg = (
                 f"Battery Charger test on {charger_name} ended at {now_str}\n"
@@ -3645,6 +3715,7 @@ class MainWindow(QMainWindow):
         IMPORTANT: This runs in a background thread - only emit signals here,
         do NOT access GUI elements or perform database operations directly.
         """
+        self._last_status_at = time.time()  # Freshness of device.last_status (_live_battery_voltage)
         # Skip if still processing previous update (prevents signal queue buildup)
         if self._processing_status:
             return
@@ -4063,6 +4134,10 @@ class MainWindow(QMainWindow):
                         self.battery_load_panel.status_label.setText("Test Aborted (Load Off)")
                         self.battery_load_panel.progress_bar.setValue(100)
                         self.battery_load_panel._test_running = False
+                        # Not a complete sweep (e.g. the device's own cutoff): no rating,
+                        # but show the fit of the partial sweep like a normal stop does
+                        self.battery_load_panel.last_test_completed = False
+                        self._update_battery_load_summary()
 
                     # Stop charger load test if running
                     if cl_was_running:
@@ -4089,20 +4164,24 @@ class MainWindow(QMainWindow):
 
                     # Save test data if auto-save is enabled
                     saved_path = None
-                    if pb_was_running and self.power_bank_panel.autosave_checkbox.isChecked():
-                        saved_path = self._save_power_bank_json()
-                        if saved_path:
-                            self.history_panel.refresh()
+                    if pb_was_running:
+                        if self.power_bank_panel.autosave_checkbox.isChecked():
+                            saved_path = self._save_power_bank_json()
+                            if saved_path:
+                                self.history_panel.refresh()
+                    elif bl_was_running:
+                        # Save with the panel that ran the test, not the first one with autosave
+                        if self.battery_load_panel.autosave_checkbox.isChecked():
+                            saved_path = self._save_battery_load_json()
+                            if saved_path:
+                                self.history_panel.refresh()
+                    elif cl_was_running:
+                        if self.charger_panel.autosave_checkbox.isChecked():
+                            saved_path = self._save_charger_json()
+                            if saved_path:
+                                self.history_panel.refresh()
                     elif self.battery_capacity_panel.autosave_checkbox.isChecked():
                         saved_path = self._save_test_json()
-                    elif self.battery_load_panel.autosave_checkbox.isChecked():
-                        saved_path = self._save_battery_load_json()
-                        if saved_path:
-                            self.history_panel.refresh()
-                    elif self.charger_panel.autosave_checkbox.isChecked():
-                        saved_path = self._save_charger_json()
-                        if saved_path:
-                            self.history_panel.refresh()
 
                     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 

@@ -1264,9 +1264,9 @@ class BatteryChargerPanel(QWidget):
 
     def set_connected(self, connected: bool):
         """Update UI based on connection status."""
-        # Start button always enabled (auto-connect handles connection)
-        # Only disable when test is running
-        self.start_btn.setEnabled(not self._test_running)
+        # Start button always enabled: auto-connect handles the connection, and
+        # while a test runs it is the Abort button
+        self.start_btn.setEnabled(True)
         if not connected:
             self.status_label.setText("Not Connected")
             self.status_label.setStyleSheet("color: red;")
