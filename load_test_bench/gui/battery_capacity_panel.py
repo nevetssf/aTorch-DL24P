@@ -33,7 +33,14 @@ from PySide6.QtCore import Qt, Slot, Signal, QTimer
 
 from ..automation.test_runner import TestRunner, TestProgress, TestState
 from ..data.database import Database
-from .battery_info_widget import BatteryInfoWidget
+from .battery_info_widget import (
+    BatteryInfoWidget, DEFAULT_PRESET_FILES, USER_PRESETS_CATEGORY, preset_names,
+)
+from .cutoff_warning import (
+    confirm_balanced, confirm_ble_current, confirm_c_rate, confirm_cr_current, confirm_cutoff,
+)
+from ..automation.c_rate_check import MAX_C_RATE_DISCHARGE
+from .ble_mode import SETPOINT_NOTICE, ble_notice
 
 
 class BatteryCapacityPanel(QWidget):
@@ -64,9 +71,14 @@ class BatteryCapacityPanel(QWidget):
         self.database = database
         self._loading_settings = False  # Flag to prevent save during load
 
+        # Callable returning the live battery voltage (or None), set by MainWindow
+        self.live_voltage_provider = None
+
         # Load default presets from resources/battery_capacity directory
-        self._camera_battery_presets = self._load_presets_file("battery_capacity/presets_camera.json")
-        self._household_battery_presets = self._load_presets_file("battery_capacity/presets_household.json")
+        # Default battery presets by category
+        self._default_battery_presets = {
+            category: self._load_presets_file(path) for category, path in DEFAULT_PRESET_FILES
+        }
         self._default_test_presets = self._load_presets_file("battery_capacity/presets_test.json")
 
         # User presets directories and settings file
@@ -102,7 +114,8 @@ class BatteryCapacityPanel(QWidget):
 
         # Test presets row (at top)
         test_presets_layout = QHBoxLayout()
-        test_presets_layout.addWidget(QLabel("Presets"))
+        self._test_presets_label = QLabel("Presets")
+        test_presets_layout.addWidget(self._test_presets_label)
         self.test_presets_combo = QComboBox()
         self.test_presets_combo.setToolTip("Load saved test configuration presets")
         test_presets_layout.addWidget(self.test_presets_combo, 1)
@@ -124,10 +137,12 @@ class BatteryCapacityPanel(QWidget):
         params_panel = QGroupBox()
         params_panel_layout = QVBoxLayout(params_panel)
         params_panel_layout.setContentsMargins(6, 6, 6, 6)
+        params_panel_layout.addWidget(ble_notice(self, SETPOINT_NOTICE))
 
         # Discharge type selection
         type_layout = QHBoxLayout()
-        type_layout.addWidget(QLabel("Discharge Type"))
+        self._type_label = QLabel("Discharge Type")
+        type_layout.addWidget(self._type_label)
         self.type_combo = QComboBox()
         self.type_combo.addItems(["Current", "Resistance"])
         self.type_combo.setToolTip("Current = Constant Current (CC)\nResistance = Constant Resistance (CR)")
@@ -240,7 +255,7 @@ class BatteryCapacityPanel(QWidget):
         layout.addWidget(config_group)
 
         # Middle: Battery info (using shared widget)
-        self.battery_info_widget = BatteryInfoWidget("Battery Info", 350)
+        self.battery_info_widget = BatteryInfoWidget("Battery Info", 430)
         self.battery_info_widget.settings_changed.connect(self._on_battery_info_changed)
         self.battery_info_widget.settings_changed.connect(self._on_filename_field_changed)
         # Connect preset controls
@@ -529,7 +544,8 @@ class BatteryCapacityPanel(QWidget):
         is_li_ion = info.get("technology") == "Li-Ion"
         has_capacity = info.get("nominal_capacity_mah", 0) > 0
         is_cc_mode = self.type_combo.currentIndex() == 0
-        visible = is_cc_mode
+        # Hidden over Bluetooth together with the current row (current cannot be set)
+        visible = is_cc_mode and not getattr(self, "_ble_mode", False)
         enabled = is_li_ion and has_capacity and is_cc_mode
         self.c2_btn.setVisible(visible)
         self.c5_btn.setVisible(visible)
@@ -574,6 +590,24 @@ class BatteryCapacityPanel(QWidget):
             # Emit with zeros to signal stop
             self.start_test_requested.emit(0, 0, 0, 0)
         else:
+            battery_info = self.battery_info_widget.get_battery_info()
+            # Over Bluetooth the setpoint cannot be set or checked: the user confirms it
+            if getattr(self, "_ble_mode", False):
+                if not confirm_ble_current(self, battery_info, MAX_C_RATE_DISCHARGE):
+                    return
+            else:
+                if self.type_combo.currentIndex() == 0:  # CC
+                    ok = confirm_c_rate(self, self.value_spin.value(), battery_info, MAX_C_RATE_DISCHARGE)
+                else:  # CR
+                    ok = confirm_cr_current(self, self.value_spin.value(), battery_info,
+                                            MAX_C_RATE_DISCHARGE, self.live_voltage_provider)
+                if not ok:
+                    return
+            if not confirm_cutoff(self, self.cutoff_spin, battery_info, self.live_voltage_provider):
+                return
+            if not confirm_balanced(self, battery_info, self.live_voltage_provider):
+                return
+
             # Get test parameters (connection check will happen in main_window)
             # Map combo index to discharge type: 0=CC, 2=CR
             type_map = [0, 2]  # combo index 0→CC(0), combo index 1→CR(2)
@@ -593,6 +627,24 @@ class BatteryCapacityPanel(QWidget):
             # Then start test (turns on load and starts logging)
             self.start_test_requested.emit(discharge_type, value, cutoff, duration)
             self._update_ui_running()
+
+    def set_ble_mode(self, enabled: bool) -> None:
+        """Adapt settings to Bluetooth: no type/current, software cutoff and time limit."""
+        self._ble_mode = enabled
+        self._ble_notice.setVisible(enabled)
+        # Test presets mainly store type/current, which cannot be set over Bluetooth
+        for w in (self._test_presets_label, self.test_presets_combo,
+                  self.save_test_preset_btn, self.delete_test_preset_btn):
+            w.setVisible(not enabled)
+        self._type_label.setVisible(not enabled)
+        self.type_combo.setVisible(not enabled)
+        self.params_form.setRowVisible(self.value_label, not enabled)
+        self._update_c_rate_buttons()
+        self.params_form.labelForField(self.cutoff_spin).setText("SW Cutoff" if enabled else "Cutoff")
+        self.time_limit_group.setTitle("SW Time Limit" if enabled else "Time Limit")
+        self.apply_btn.setToolTip(
+            "Apply cutoff and time limit (enforced by the app over Bluetooth)" if enabled
+            else "Apply test settings to device without starting test")
 
     @Slot()
     def _on_apply_clicked(self) -> None:
@@ -925,55 +977,21 @@ class BatteryCapacityPanel(QWidget):
             self.summary_energy_item.setText("--")
 
     def _load_battery_presets_list(self) -> None:
-        """Load the list of battery presets into the combo box."""
-        self.battery_info_widget.presets_combo.clear()
-        self.battery_info_widget.presets_combo.addItem("")  # Empty option
-
-        # Add Camera Presets section
-        if self._camera_battery_presets:
-            self.battery_info_widget.presets_combo.addItem("--- Camera Presets ---")
-            model = self.battery_info_widget.presets_combo.model()
-            item = model.item(self.battery_info_widget.presets_combo.count() - 1)
-            item.setEnabled(False)
-
-            for preset_name in sorted(self._camera_battery_presets.keys()):
-                self.battery_info_widget.presets_combo.addItem(preset_name)
-
-        # Add Household Presets section
-        if self._household_battery_presets:
-            self.battery_info_widget.presets_combo.insertSeparator(self.battery_info_widget.presets_combo.count())
-            self.battery_info_widget.presets_combo.addItem("--- Household Presets ---")
-            model = self.battery_info_widget.presets_combo.model()
-            item = model.item(self.battery_info_widget.presets_combo.count() - 1)
-            item.setEnabled(False)
-
-            for preset_name in sorted(self._household_battery_presets.keys()):
-                self.battery_info_widget.presets_combo.addItem(preset_name)
-
-        # Get user presets from files
-        user_presets = sorted(self._battery_presets_dir.glob("*.json"))
-        if user_presets:
-            # Add separator and header
-            self.battery_info_widget.presets_combo.insertSeparator(self.battery_info_widget.presets_combo.count())
-            self.battery_info_widget.presets_combo.addItem("--- User Presets ---")
-            model = self.battery_info_widget.presets_combo.model()
-            item = model.item(self.battery_info_widget.presets_combo.count() - 1)
-            item.setEnabled(False)
-
-            # Add user presets
-            for preset_file in user_presets:
-                self.battery_info_widget.presets_combo.addItem(preset_file.stem)
+        """Load battery presets into the category and preset combo boxes."""
+        groups = [(cat, preset_names(cat, presets)) for cat, presets in self._default_battery_presets.items()]
+        user_presets = [f.stem for f in sorted(self._battery_presets_dir.glob("*.json"))]
+        groups.append((USER_PRESETS_CATEGORY, user_presets))
+        self.battery_info_widget.set_preset_groups(groups)
 
     def _is_default_battery_preset(self, name: str) -> bool:
         """Check if a battery preset name is a default (read-only) preset."""
-        return name in self._camera_battery_presets or name in self._household_battery_presets
+        return any(name in presets for presets in self._default_battery_presets.values())
 
     def _get_default_battery_preset(self, name: str) -> Optional[dict]:
         """Get default battery preset data by name."""
-        if name in self._camera_battery_presets:
-            return self._camera_battery_presets[name]
-        if name in self._household_battery_presets:
-            return self._household_battery_presets[name]
+        for presets in self._default_battery_presets.values():
+            if name in presets:
+                return presets[name]
         return None
 
     @Slot(int)
@@ -1012,7 +1030,9 @@ class BatteryCapacityPanel(QWidget):
         # Apply preset data to UI
         self.battery_info_widget.set_battery_info(data)
 
-        # Emit signal to trigger sync to battery load panel
+        # set_battery_info emits nothing while loading: save the session and sync
+        # Battery Load explicitly (as BatteryLoadPanel does)
+        self.battery_info_widget.settings_changed.emit()
         self.battery_info_changed.emit()
 
     @Slot()
@@ -1070,9 +1090,7 @@ class BatteryCapacityPanel(QWidget):
                 json.dump(data, f, indent=2)
             self._load_battery_presets_list()
             # Select the newly saved preset
-            index = self.battery_info_widget.presets_combo.findText(safe_name)
-            if index >= 0:
-                self.battery_info_widget.presets_combo.setCurrentIndex(index)
+            self.battery_info_widget.select_preset(safe_name, notify=True)
             # Emit signal so other panels can reload their preset lists
             self.battery_info_widget.preset_list_changed.emit()
         except Exception as e:
@@ -1327,8 +1345,9 @@ class BatteryCapacityPanel(QWidget):
             "BatteryCapacity",
             safe_manufacturer,
             safe_battery_name,
-            type_names[discharge_type],
-            f"{value}{type_units[discharge_type]}",
+            # Over Bluetooth the setpoint is whatever is set on the device
+            *(["BLE"] if getattr(self, "_ble_mode", False)
+              else [type_names[discharge_type], f"{value}{type_units[discharge_type]}"]),
             f"{cutoff}V-cutoff",
             timestamp,
         ]
@@ -1369,6 +1388,7 @@ class BatteryCapacityPanel(QWidget):
         # Get battery info from widget
         battery_info = self.battery_info_widget.get_battery_info()
         battery_info["preset"] = self.battery_info_widget.presets_combo.currentText()
+        battery_info["preset_category"] = self.battery_info_widget.category_combo.currentText()
 
         settings = {
             "test_config": {
@@ -1431,11 +1451,9 @@ class BatteryCapacityPanel(QWidget):
             battery_info = settings.get("battery_info", {})
             self.battery_info_widget.set_battery_info(battery_info)
             if "preset" in battery_info and battery_info["preset"]:
-                index = self.battery_info_widget.presets_combo.findText(battery_info["preset"])
-                if index >= 0:
-                    self.battery_info_widget.presets_combo.blockSignals(True)
-                    self.battery_info_widget.presets_combo.setCurrentIndex(index)
-                    self.battery_info_widget.presets_combo.blockSignals(False)
+                self.battery_info_widget.select_preset(battery_info["preset"])
+            elif battery_info.get("preset_category"):
+                self.battery_info_widget.clear_preset(battery_info["preset_category"])
 
             # Load Auto Save setting
             if "autosave" in settings:

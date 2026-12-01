@@ -281,6 +281,37 @@ class StatusPanel(QWidget):
         # Spacer
         layout.addStretch()
 
+    BLE_UNAVAILABLE_TIP = "Not reported by the device over Bluetooth"
+
+    def _ble_unavailable_rows(self):
+        """Rows the DL24P does not report over Bluetooth."""
+        return [
+            (self.battery_resistance_row_label, self.battery_resistance_label,
+             self.battery_resistance_unit_label),
+            (self.ext_temp_row_label, self.ext_temp_label, self.ext_temp_unit_label),
+            (self.fan_row_label, self.fan_label, self.fan_unit_label),
+        ]
+
+    def set_ble_mode(self, enabled: bool) -> None:
+        """Grey out readings that are not available over Bluetooth."""
+        self._ble_mode = enabled
+        self._apply_ble_rows()
+
+    def _apply_ble_rows(self) -> None:
+        ble = getattr(self, "_ble_mode", False)
+        connected = self.voltage_label.isEnabled()
+        self.energy_label.setToolTip("Bluetooth reports energy only in 10 Wh steps" if ble else "")
+        self.resistance_label.setToolTip(
+            "Calculated as V/I (Bluetooth: 0.1 V voltage resolution)" if ble else "")
+        for widgets in self._ble_unavailable_rows():
+            for w in widgets:
+                w.setEnabled(connected and not ble)
+                w.setToolTip(self.BLE_UNAVAILABLE_TIP if ble else "")
+            if ble:
+                widgets[1].setText("n/a")
+            elif widgets[1].text() == "n/a":
+                widgets[1].setText("---")
+
     def set_connected(self, connected: bool) -> None:
         """Update UI for connection state."""
         # Grey out group titles when disconnected
@@ -345,6 +376,7 @@ class StatusPanel(QWidget):
             self.log_switch.setChecked(False)
             self._update_logging_labels(False)
             self.clear()  # Reset values to "---"
+        self._apply_ble_rows()
 
     def _update_logging_labels(self, logging: bool) -> None:
         """Update the ON/OFF labels based on logging state."""
@@ -386,7 +418,9 @@ class StatusPanel(QWidget):
 
     def update_status(self, status: DeviceStatus) -> None:
         """Update display with device status."""
-        self.voltage_label.setText(f"{status.voltage_v:.3f}")
+        ble = getattr(self, "_ble_mode", False)
+        # Bluetooth reports voltage in 0.1 V steps: do not show fake precision
+        self.voltage_label.setText(f"{status.voltage_v:.1f}" if ble else f"{status.voltage_v:.3f}")
 
         # Current: Auto-scale when >= 100 mA
         current_ma = status.current_a * 1000
@@ -406,18 +440,29 @@ class StatusPanel(QWidget):
             self.power_label.setText(f"{power_mw:.3f}")
             self.power_unit_label.setText("mW")
 
-        # Load resistance (from device)
-        self.resistance_label.setText(f"{status.resistance_ohm:.3f}")
-
-        # Battery internal resistance (calculated as total R - load R)
-        battery_r = status.calculated_battery_resistance_ohm
-        if battery_r > 0:
-            self.battery_resistance_label.setText(f"{battery_r:.3f}")
+        if ble:
+            # Calculated V/I; voltage has only 0.1 V resolution
+            self.resistance_label.setText(f"{status.resistance_ohm:.2f}" if status.current_a > 0.005
+                                          else "---")
         else:
-            self.battery_resistance_label.setText("---")
+            # Load resistance (from device)
+            self.resistance_label.setText(f"{status.resistance_ohm:.3f}")
 
+            # Battery internal resistance (calculated as total R - load R)
+            battery_r = status.calculated_battery_resistance_ohm
+            if battery_r > 0:
+                self.battery_resistance_label.setText(f"{battery_r:.3f}")
+            else:
+                self.battery_resistance_label.setText("---")
+
+        if ble:
+            # Bluetooth resolution: capacity 10 mAh, energy 10 Wh
+            self.capacity_label.setText(f"{status.capacity_mah / 1000:.2f}")
+            self.capacity_unit_label.setText("Ah")
+            self.energy_label.setText(f"{status.energy_wh:.0f}")
+            self.energy_unit_label.setText("Wh")
         # Capacity: Auto-scale when >= 100 mAh
-        if status.capacity_mah >= 100:
+        elif status.capacity_mah >= 100:
             self.capacity_label.setText(f"{status.capacity_mah / 1000:.3f}")
             self.capacity_unit_label.setText("Ah")
         else:
@@ -426,7 +471,9 @@ class StatusPanel(QWidget):
 
         # Energy: Auto-scale when >= 100 mWh
         energy_mwh = status.energy_wh * 1000
-        if energy_mwh >= 100:
+        if ble:
+            pass
+        elif energy_mwh >= 100:
             self.energy_label.setText(f"{status.energy_wh:.3f}")
             self.energy_unit_label.setText("Wh")
         else:
@@ -434,7 +481,8 @@ class StatusPanel(QWidget):
             self.energy_unit_label.setText("mWh")
 
         self.temp_label.setText(f"{status.mosfet_temp_c:.1f}")
-        self.ext_temp_label.setText(f"{status.ext_temp_c:.1f}")
+        if not ble:
+            self.ext_temp_label.setText(f"{status.ext_temp_c:.1f}")
 
         # Load status
         if status.load_on:
@@ -465,7 +513,8 @@ class StatusPanel(QWidget):
             self.ureg_label.setText("")
 
         # Fan
-        self.fan_label.setText(f"{status.fan_speed_rpm}")
+        if not ble:
+            self.fan_label.setText(f"{status.fan_speed_rpm}")
 
     def set_logging_time(self, seconds: float) -> None:
         """Set the logging time display.
@@ -500,3 +549,4 @@ class StatusPanel(QWidget):
         self.warning_label.setText("")
         self.ureg_label.setText("")
         self.fan_label.setText("---")
+        self._apply_ble_rows()

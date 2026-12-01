@@ -1,0 +1,7 @@
+{
+  "SLA 6V 4.5Ah": {"name": "6V 4.5Ah", "manufacturer": "", "oem_equivalent": "", "rated_voltage": 6.0, "nominal_capacity": 4500, "nominal_energy": 27.0, "technology": "Lead Acid", "dimensions_mm": {"length": 70, "width": 47, "thickness": 101}, "color": "Black"},
+  "SLA 12V 1.2Ah": {"name": "12V 1.2Ah", "manufacturer": "", "oem_equivalent": "", "rated_voltage": 12.0, "nominal_capacity": 1200, "nominal_energy": 14.4, "technology": "Lead Acid", "dimensions_mm": {"length": 97, "width": 43, "thickness": 52}, "color": "Black"},
+  "SLA 12V 7Ah": {"name": "12V 7Ah", "manufacturer": "", "oem_equivalent": "", "rated_voltage": 12.0, "nominal_capacity": 7000, "nominal_energy": 84.0, "technology": "Lead Acid", "dimensions_mm": {"length": 151, "width": 65, "thickness": 94}, "color": "Black"},
+  "SLA 12V 9Ah": {"name": "12V 9Ah", "manufacturer": "", "oem_equivalent": "", "rated_voltage": 12.0, "nominal_capacity": 9000, "nominal_energy": 108.0, "technology": "Lead Acid", "dimensions_mm": {"length": 151, "width": 65, "thickness": 94}, "color": "Black"},
+  "SLA 12V 12Ah": {"name": "12V 12Ah", "manufacturer": "", "oem_equivalent": "", "rated_voltage": 12.0, "nominal_capacity": 12000, "nominal_energy": 144.0, "technology": "Lead Acid", "dimensions_mm": {"length": 151, "width": 98, "thickness": 95}, "color": "Black"}
+}
