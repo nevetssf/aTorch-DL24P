@@ -78,6 +78,10 @@ class DeviceStatus:
     # Resistance values (from USB HID device)
     load_r_ohm: Optional[float] = None  # Load resistance measured by device (Ω)
     battery_r_ohm: Optional[float] = None  # Battery internal resistance (Ω)
+    # time.monotonic() when the device thread received this status (set by MainWindow)
+    received_at: Optional[float] = None
+    # False when voltage/current/load state are not from a measurement (USB HID: COUNTERS reply missing)
+    measurement_valid: bool = True
 
     @property
     def resistance_ohm(self) -> float:

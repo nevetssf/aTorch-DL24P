@@ -1910,6 +1910,8 @@ class MainWindow(QMainWindow):
         # Load test configuration into battery load panel
         self.battery_load_panel._loading_settings = True
         try:
+            # The loaded verdict (completed, pulse result) is what Save writes back
+            self.battery_load_panel.restore_saved_result(data.get("summary", {}), data.get("readings", []))
             test_config = data.get("test_config", {})
             if "load_type" in test_config:
                 self.battery_load_panel.load_type_combo.setCurrentText(test_config["load_type"])
@@ -1926,6 +1928,8 @@ class MainWindow(QMainWindow):
                 self.battery_load_panel.dwell_time_spin.setValue(test_config["settle_time"])
             if "voltage_cutoff" in test_config:
                 self.battery_load_panel.v_cutoff_spin.setValue(test_config["voltage_cutoff"])
+            if "pulse_width_ms" in test_config:
+                self.battery_load_panel.pulse_width_spin.setValue(int(test_config["pulse_width_ms"]))
 
             # Load battery info
             battery_info = data.get("battery_info", {})
@@ -1941,6 +1945,7 @@ class MainWindow(QMainWindow):
                 "Current": "Current",
                 "Power": "Power",
                 "Resistance": "R Load",
+                "Pulse": "Time",
             }
             x_axis = x_axis_map.get(load_type, "Current")
             self.plot_panel.x_axis_combo.setCurrentText(x_axis)
@@ -2018,6 +2023,8 @@ class MainWindow(QMainWindow):
                     max_current_a=max((r.get("current_a") or 0 for r in readings), default=None),
                     levels=current_levels(r.get("current_a") for r in readings),
                     steps=step_resistances((r.get("current_a"), r.get("voltage_v")) for r in readings),
+                    pulse_result=summary.get("pulse_result"),
+                    samples=[(r.get("current_a"), r.get("voltage_v")) for r in readings],
                 )
 
             self.statusbar.showMessage(f"Loaded Battery Load test: {Path(file_path).name}")
@@ -2575,6 +2582,8 @@ class MainWindow(QMainWindow):
 
         # Signal panel to proceed with device configuration
         self.battery_load_panel.continue_after_init()
+        if not self.battery_load_panel._test_running:
+            return  # Not started (device rejected a setting, test not safe): the panel reported why
 
         self.statusbar.showMessage("Battery Load test started")
 
@@ -2634,6 +2643,8 @@ class MainWindow(QMainWindow):
             max_current_a=max((r.current_a for r in self._accumulated_readings), default=None),
             levels=current_levels(r.current_a for r in self._accumulated_readings),
             steps=step_resistances((r.current_a, r.voltage_v) for r in self._accumulated_readings),
+            pulse_result=self.battery_load_panel.last_pulse_result,
+            samples=[(r.current_a, r.voltage_v) for r in self._accumulated_readings],
         )
 
     def _capacity_cutoff_still_safe(self) -> bool:
@@ -2753,10 +2764,14 @@ class MainWindow(QMainWindow):
                 filename = self.battery_load_panel.generate_test_filename()
 
         completed = self.battery_load_panel.last_test_completed
+        summary_extra = {} if completed is None else {"completed": completed}
+        pulse_result = self.battery_load_panel.pulse_result_for_saving()
+        if test_config.get("load_type") == "Pulse" and pulse_result is not None:
+            summary_extra["pulse_result"] = pulse_result
         result = self._write_test_json(filename, test_config, battery_info,
                                        list(self._accumulated_readings),
                                        test_panel_type="battery_load",
-                                       summary_extra=None if completed is None else {"completed": completed})
+                                       summary_extra=summary_extra or None)
         if result is None:
             self.statusbar.showMessage("Failed to save test data")
         return result
@@ -3716,6 +3731,13 @@ class MainWindow(QMainWindow):
         do NOT access GUI elements or perform database operations directly.
         """
         self._last_status_at = time.time()  # Freshness of device.last_status (_live_battery_voltage)
+        # Reception time in the device thread: the GUI may process the status later (pulse test).
+        # USB HID already stamps it when the measurement (COUNTERS) arrives.
+        try:
+            if getattr(status, "received_at", None) is None:
+                status.received_at = time.monotonic()
+        except AttributeError:
+            pass
         # Skip if still processing previous update (prevents signal queue buildup)
         if self._processing_status:
             return
@@ -4089,10 +4111,12 @@ class MainWindow(QMainWindow):
         self.control_panel.pulse_comm_indicator()
 
         self.status_panel.update_status(status)
+        self.battery_load_panel.update_status(status)
 
         # Poll load state during test — abort test if load is off
-        # This only applies to automated tests, not manual logging
-        if self._test_logging and self._current_session:
+        # This only applies to automated tests, not manual logging. Only real measurements
+        # count: a status without a COUNTERS reply carries a placeholder load_on=False.
+        if self._test_logging and self._current_session and getattr(status, "measurement_valid", True):
             import time as _time
             if status.load_on:
                 self._load_off_count = 0  # Reset counter when load is on
@@ -4128,6 +4152,7 @@ class MainWindow(QMainWindow):
 
                     # Stop battery load test if running
                     if bl_was_running:
+                        self.battery_load_panel.record_load_off()  # Pulse test: tripped
                         self.battery_load_panel._test_timer.stop()
                         self.battery_load_panel.start_btn.setText("Start")
                         self.battery_load_panel.start_btn.setEnabled(True)
@@ -4418,6 +4443,15 @@ class MainWindow(QMainWindow):
         else:
             self.debug_window.log_error("Not connected to device")
 
+    def _cancel_start_delays(self) -> None:
+        """Stop every pending test start countdown (each would configure the device and switch the load on)."""
+        for name in ("_start_delay_timer", "_pb_start_delay_timer", "_bl_start_delay_timer",
+                     "_cl_start_delay_timer", "_bc_start_delay_timer"):
+            timer = getattr(self, name, None)
+            if timer is not None:
+                timer.stop()
+                setattr(self, name, None)
+
     def closeEvent(self, event: QCloseEvent) -> None:
         """Handle window close."""
         if self.test_runner and self.test_runner.is_running:
@@ -4431,6 +4465,37 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self.test_runner.stop()
+
+        # Sweep and pulse tests run on panel timers, outside the test runner: stop them and
+        # switch the load off before the device is disconnected (a pulse may be on right now)
+        sweep_panels = [p for p in (self.battery_load_panel, self.charger_panel, self.battery_charger_panel)
+                        if getattr(p, "_test_running", False)]
+        if sweep_panels:
+            reply = QMessageBox.question(
+                self, "Test Running", "A test is currently running. Stop it and quit?",
+                QMessageBox.Yes | QMessageBox.No)
+            if reply == QMessageBox.No:
+                event.ignore()
+                return
+
+        # Quitting: no start countdown may switch the load on any more (dialogs below run the
+        # event loop, in which a pending countdown would otherwise fire)
+        self._cancel_start_delays()
+
+        if sweep_panels:
+            off = self.battery_load_panel.stop_for_shutdown()
+            for panel in (self.charger_panel, self.battery_charger_panel):
+                if getattr(panel, "_test_running", False):
+                    panel._test_timer.stop()
+                    panel._test_running = False
+            if self.device and self.device.is_connected:
+                try:
+                    off = self.device.turn_off() is not False  # The final attempt decides
+                except Exception:
+                    off = False
+            if not off:
+                QMessageBox.critical(self, "Load Still On",
+                                     "The load could NOT be switched off. Switch it off on the DL24P now.")
 
         # Save automation panel state before closing
         self._save_automation_panel_state()

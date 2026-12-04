@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtWidgets import QWidgetAction
 from PySide6.QtCore import Signal, QDate, Qt, QRegularExpression
-from PySide6.QtGui import QRegularExpressionValidator, QColor, QIcon, QPixmap
+from PySide6.QtGui import QRegularExpressionValidator, QColor, QIcon, QPixmap, QValidator
 
 from .battery_icon import CYLINDER, POUCH, battery_pixmap, battery_shape
 
@@ -62,6 +62,65 @@ COLORS = {
     "Light Blue": "#81d4fa", "Teal": "#00897b", "Green": "#388e3c", "Yellow": "#fbc02d",
     "Gold": "#c9a227", "Orange": "#f57c00", "Brown": "#6d4c41",
 }
+
+
+class MaxDischargeSpinBox(QDoubleSpinBox):
+    """Maximum discharge current in A; also accepts a C rating ("15C"), converted with the capacity.
+
+    The value is always stored in A; the C equivalent is shown in the suffix.
+    """
+
+    def __init__(self, capacity_mah, parent=None):
+        super().__init__(parent)
+        self._capacity_mah = capacity_mah  # Callable returning the nominal capacity (mAh)
+        self.setKeyboardTracking(False)  # Suffix changes while typing would move the cursor
+        self.valueChanged.connect(self.update_suffix)
+
+    def _body(self, text: str) -> str:
+        """Text without prefix and suffix (and a typed unit)."""
+        body = text
+        if self.prefix() and body.startswith(self.prefix()):
+            body = body[len(self.prefix()):]
+        if self.suffix() and body.endswith(self.suffix()):
+            body = body[:-len(self.suffix())]
+        body = body.strip()
+        if body[-1:] in ("A", "a"):
+            body = body[:-1].strip()
+        return body
+
+    @staticmethod
+    def _c_rating(body: str):
+        """C rating typed as e.g. "15C" or "15 c", None if not a C rating, -1 if incomplete."""
+        if body[-1:] not in ("C", "c"):
+            return None
+        number = body[:-1].strip().replace(",", ".")
+        try:
+            return float(number)
+        except ValueError:
+            return -1
+
+    def validate(self, text, pos):
+        c_rating = self._c_rating(self._body(text))
+        if c_rating is None:
+            return super().validate(text, pos)
+        if c_rating < 0 or self._capacity_mah() <= 0:
+            return QValidator.Intermediate, text, pos  # Needs a number and a capacity
+        return QValidator.Acceptable, text, pos
+
+    def valueFromText(self, text):
+        c_rating = self._c_rating(self._body(text))
+        if c_rating is not None and c_rating >= 0:
+            return round(c_rating * self._capacity_mah() / 1000, 2)
+        return super().valueFromText(text)
+
+    def update_suffix(self, *args) -> None:
+        """Show the C equivalent next to the current, e.g. "22.50 A (15C)"."""
+        capacity = self._capacity_mah()
+        if self.value() > 0 and capacity > 0:
+            c_rating = self.locale().toString(self.value() * 1000 / capacity, "g", 3)
+            self.setSuffix(f" A ({c_rating}C)")
+        else:
+            self.setSuffix(" A")
 
 
 class EditableCombo(QComboBox):
@@ -345,7 +404,7 @@ class BatteryInfoWidget(QGroupBox):
         capacity_layout.addWidget(self.nominal_energy_spin)
 
         # Maximum continuous discharge current from the datasheet; 0 = unknown
-        self.max_discharge_spin = QDoubleSpinBox()
+        self.max_discharge_spin = MaxDischargeSpinBox(lambda: self.nominal_capacity_spin.value())
         self.max_discharge_spin.setRange(0.0, 1000.0)
         self.max_discharge_spin.setDecimals(2)
         self.max_discharge_spin.setButtonSymbols(QDoubleSpinBox.NoButtons)
@@ -353,7 +412,8 @@ class BatteryInfoWidget(QGroupBox):
         self.max_discharge_spin.setSuffix(" A")
         self.max_discharge_spin.setSpecialValueText("max –")
         self.max_discharge_spin.setToolTip(
-            "Maximum continuous discharge current (datasheet). Tests above it are not started; "
+            "Maximum continuous discharge current (datasheet). Enter amps, or a C rating such as "
+            "\"15C\" (converted with the capacity). Tests above it are not started; "
             "when unset, the limit is 2C for load sweeps and 1C for capacity tests.")
         capacity_layout.addWidget(self.max_discharge_spin)
         info_layout.addRow("Capacity", capacity_layout)
@@ -517,6 +577,7 @@ class BatteryInfoWidget(QGroupBox):
         self.rated_voltage_spin.valueChanged.connect(lambda: self._emit_changed())
         self.technology_combo.currentIndexChanged.connect(lambda: self._emit_changed())
         self.nominal_capacity_spin.valueChanged.connect(self._on_capacity_edited)
+        self.nominal_capacity_spin.valueChanged.connect(self.max_discharge_spin.update_suffix)
         self.nominal_capacity_spin.valueChanged.connect(lambda: self._emit_changed())
         self.nominal_energy_spin.valueChanged.connect(lambda: self._emit_changed())
         for spin in self.dimension_spins.values():
