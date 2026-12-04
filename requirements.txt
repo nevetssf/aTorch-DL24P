@@ -4,6 +4,7 @@ pyserial>=3.5
 numpy>=1.24.0
 pandas>=2.0.0
 hidapi>=0.14.0
+bleak>=0.22.0
 
 matplotlib>=3.10.0
 seaborn>=0.13.0
