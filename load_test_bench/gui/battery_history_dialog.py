@@ -7,11 +7,14 @@ from typing import Dict, List, Optional
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QMarginsF, QUrl, Qt, Signal
+from PySide6.QtGui import QImage, QPageLayout, QPageSize, QPdfWriter, QTextDocument
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton,
-    QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QAbstractItemView, QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox,
+    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
+
+from ..automation.battery_report import Report, build_report, default_file_name, save_html
 
 from ..automation.battery_history import (
     REPEATABILITY_OHM,
@@ -65,6 +68,9 @@ class BatteryHistoryDialog(QDialog):
 
     test_selected = Signal(str, str)  # file path, test_panel_type
     _loaded = Signal(int, object, object)  # generation, records, serial to show
+    _report_built = Signal(str, object)  # path, Report or the exception
+    report_saved = Signal(str)
+    report_failed = Signal(str)
 
     def __init__(self, test_data_dir: Path, serial: Optional[str] = None, parent=None):
         super().__init__(parent)
@@ -74,7 +80,10 @@ class BatteryHistoryDialog(QDialog):
         self._groups: Dict[str, List[TestRecord]] = {}
         self._generation = 0
         self.loading = False
+        self.reporting = False
+        self.last_report_path = None
         self._loaded.connect(self._on_loaded)
+        self._report_built.connect(self._on_report_built)
 
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
@@ -86,6 +95,11 @@ class BatteryHistoryDialog(QDialog):
         self.refresh_btn = QPushButton("Refresh")
         self.refresh_btn.clicked.connect(lambda: self.refresh(self.current_serial()))
         top.addWidget(self.refresh_btn)
+        self.report_btn = QPushButton("Report...")
+        self.report_btn.setToolTip("Save a one-page report of this battery (PDF or HTML)")
+        self.report_btn.clicked.connect(lambda: self.save_report())  # clicked would pass `checked` as path
+        self.report_btn.setEnabled(False)
+        top.addWidget(self.report_btn)
         layout.addLayout(top)
 
         self.summary_label = QLabel()
@@ -139,6 +153,7 @@ class BatteryHistoryDialog(QDialog):
         generation = self._generation
         self.loading = True
         self.refresh_btn.setEnabled(False)
+        self.report_btn.setEnabled(False)
         self.summary_label.setStyleSheet("")
         self.summary_label.setText("Reading saved tests...")
 
@@ -173,6 +188,7 @@ class BatteryHistoryDialog(QDialog):
 
     def _show_battery(self, *_) -> None:
         serial = self.current_serial()
+        self._update_report_button()
         records = self._groups.get(serial, []) if serial else []
         self.table.setRowCount(len(records))
         for row, record in enumerate(records):
@@ -245,6 +261,75 @@ class BatteryHistoryDialog(QDialog):
         if y_range is not None:
             plot.setYRange(*y_range)
 
+    def choose_report_path(self, serial: str) -> Optional[str]:
+        """Save dialog; the suffix follows the chosen format and an existing file is only replaced on a yes."""
+        start = str(Path.home() / (default_file_name(serial) + ".pdf"))
+        path, selected = QFileDialog.getSaveFileName(self, "Battery Report", start, "PDF (*.pdf);;HTML (*.html)")
+        if not path:
+            return None
+        if not path.lower().endswith((".pdf", ".html", ".htm")):
+            path += ".html" if selected.startswith("HTML") else ".pdf"
+            # The dialog checked the name without the suffix: ask about the real file
+            if Path(path).exists() and QMessageBox.question(
+                    self, "Battery Report", f"{Path(path).name} already exists. Replace it?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return None
+        return path
+
+    def save_report(self, path: Optional[str] = None) -> bool:
+        """Report of the shown battery as PDF or HTML (by the suffix; none = PDF).
+
+        The report is built in a worker thread (it reads whole test files and draws charts);
+        the file is written when it is ready (report_saved / report_failed). False if not started.
+        """
+        serial = self.current_serial()
+        records = list(self._groups.get(serial, [])) if serial else []
+        if not records or self.reporting:
+            return False
+        if path is None:
+            path = self.choose_report_path(serial)
+            if path is None:
+                return False
+        if not path.lower().endswith((".pdf", ".html", ".htm")):
+            path += ".pdf"
+        self.reporting = True
+        self.report_btn.setEnabled(False)
+        self.report_btn.setText("Report...")
+
+        def work():
+            try:
+                result = build_report(serial, records)
+            except Exception as e:  # Shown to the user, never lost in the thread
+                result = e
+            try:
+                self._report_built.emit(path, result)
+            except RuntimeError:
+                pass  # The dialog was deleted meanwhile
+
+        threading.Thread(target=work, daemon=True, name="battery-report").start()
+        return True
+
+    def _on_report_built(self, path: str, result) -> None:
+        self.reporting = False
+        self._update_report_button()
+        try:
+            if isinstance(result, Exception):
+                raise result
+            if path.lower().endswith((".html", ".htm")):
+                save_html(result, Path(path))
+            else:
+                save_pdf(result, path)
+        except Exception as e:
+            QMessageBox.warning(self, "Battery Report", f"The report could not be saved:\n{e}")
+            self.report_failed.emit(str(e))
+            return
+        self.last_report_path = path
+        self.report_saved.emit(path)
+
+    def _update_report_button(self) -> None:
+        self.report_btn.setEnabled(not self.loading and not self.reporting
+                                   and bool(self._groups.get(self.current_serial())))
+
     def _on_double_click(self, row: int, _column: int) -> None:
         item = self.table.item(row, 0)
         serial = self.current_serial()
@@ -254,3 +339,22 @@ class BatteryHistoryDialog(QDialog):
         record = next((r for r in self._groups.get(serial, []) if r.path == path), None)
         if record is not None:
             self.test_selected.emit(record.path, record.test_type)
+
+
+def save_pdf(report: Report, path: str) -> None:
+    """The report as an A4 PDF (QTextDocument renders the HTML, images as resources)."""
+    document = QTextDocument()
+    for name, data in report.images.items():
+        document.addResource(QTextDocument.ImageResource, QUrl(name), QImage.fromData(data))
+    document.setHtml(report.html)
+    writer = QPdfWriter(path)
+    writer.setPageLayout(QPageLayout(QPageSize(QPageSize.A4), QPageLayout.Portrait, QMarginsF(12, 12, 12, 12),
+                                     QPageLayout.Millimeter))
+    writer.setResolution(110)
+    writer.setTitle(report.title)
+    open(path, "ab").close()  # QPdfWriter does not report a file it cannot write: fail here instead
+    document.setPageSize(writer.pageLayout().paintRectPixels(writer.resolution()).size().toSizeF())
+    document.print_(writer)
+    del writer  # Finishes the file
+    if not Path(path).exists() or Path(path).stat().st_size == 0:
+        raise OSError(f"The PDF could not be written: {path}")
