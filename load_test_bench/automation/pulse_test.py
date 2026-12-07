@@ -18,6 +18,7 @@ TRIPPED = "tripped"
 SUPPLY_LOST = "supply_lost"  # Battery stopped supplying (protection board off)
 CUTOFF = "cutoff"  # The DL24P switched the load off (voltage below the cutoff)
 BELOW_CUTOFF = "below_cutoff"  # Estimated voltage during the pulse below the cutoff
+TEMPERATURE = "temperature"  # The app's external temperature cutoff switched the load off
 
 MIN_PULSE_WIDTH_MS = 50
 MAX_PULSE_WIDTH_MS = 5000
@@ -203,7 +204,10 @@ class PulseResult:
                     "The DL24P averages its readings over about a second, so the dip itself is not "
                     "measured. A device that switches off at a higher voltage than the cutoff may still "
                     "fail: set the cutoff to the voltage at which your device switches off.")
-        if self.reason == BELOW_CUTOFF:
+        if self.reason == TEMPERATURE:
+            why = ("the external temperature probe reached the temperature cutoff and the load was "
+                   "switched off. Let the battery cool down before testing again.")
+        elif self.reason == BELOW_CUTOFF:
             seen = f" ({self.voltage_v:.2f} V)" if self.voltage_v is not None else ""
             why = (f"the estimated voltage during the pulse{seen} is below the {self.cutoff_v:g} V cutoff, so "
                    "the test was stopped. The DL24P's own cutoff reacts to the averaged voltage and misses "

@@ -64,6 +64,24 @@
     "pulse_width_ms": 300,
     "note": "Toy-grade RC car (1:16-1:24, brushed 280/370 motor, 2S): typical start-up peak 3-6 A. Approximate class values; your model may differ."
   },
+  "RC car 1-4A x6": {
+    "load_type": "Pulse",
+    "min": 1.0,
+    "max": 4.0,
+    "num_steps": 6,
+    "dwell_time": 8,
+    "pulse_width_ms": 300,
+    "note": "Toy-grade RC car driven in short bursts: 3-4 A when the throttle is punched, then about 1 A while driving, repeated a few times. Set V Cutoff to the voltage at which the car switches off. Approximate values; your model may differ."
+  },
+  "RC car stall 1-4A 1.5s": {
+    "load_type": "Pulse",
+    "min": 1.0,
+    "max": 4.0,
+    "num_steps": 5,
+    "dwell_time": 6,
+    "pulse_width_ms": 1500,
+    "note": "Toy-grade RC car with stuck wheels or climbing: 4 A held for 1.5 s. Longer than the DL24P's ~1 s averaging, so the voltage during the pulse is measured, not only estimated. Approximate values; your model may differ."
+  },
   "Low Resistance Sweep": {
     "load_type": "Resistance",
     "min": 1,

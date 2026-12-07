@@ -29,6 +29,7 @@ from PySide6.QtCore import Qt, QTimer
 from ..config import get_data_dir, set_data_dir, get_default_data_dir
 from ..alerts.notifier import Notifier
 from ..alerts.conditions import VoltageAlert, TemperatureAlert
+from ..automation.temp_cutoff import DEFAULT_LIMIT_C, MAX_LIMIT_C, MIN_LIMIT_C
 from ..protocol.ble_device import BLEDevice
 from ..data.database import Database
 
@@ -221,6 +222,27 @@ class SettingsDialog(QDialog):
         timing_layout.addRow("Start Delay", self.start_delay_spin)
 
         testing_layout.addWidget(timing_group)
+
+        safety_group = QGroupBox("Safety")
+        safety_layout = QFormLayout(safety_group)
+        self.temp_cutoff_check = QCheckBox("Switch the load off at")
+        self.temp_cutoff_check.setToolTip(
+            "Software cutoff from the DL24P's external temperature probe (taped to the battery).\n"
+            "The DL24P itself only protects its own heatsink. Works only while the app runs\n"
+            "and is connected. Without a probe the DL24P reports about 47.5 °C; such readings\n"
+            "never trip the cutoff, and a test start warns that the probe seems disconnected.")
+        self.temp_cutoff_spin = QSpinBox()
+        self.temp_cutoff_spin.setRange(MIN_LIMIT_C, MAX_LIMIT_C)
+        self.temp_cutoff_spin.setValue(DEFAULT_LIMIT_C)
+        self.temp_cutoff_spin.setSuffix(" °C")
+        self.temp_cutoff_spin.setToolTip("Li-ion/LiPo cells are typically rated for discharge up to 60 °C")
+        self.temp_cutoff_check.toggled.connect(self.temp_cutoff_spin.setEnabled)
+        cutoff_row = QHBoxLayout()
+        cutoff_row.addWidget(self.temp_cutoff_check)
+        cutoff_row.addWidget(self.temp_cutoff_spin)
+        cutoff_row.addStretch()
+        safety_layout.addRow("Ext. temperature", cutoff_row)
+        testing_layout.addWidget(safety_group)
         testing_layout.addStretch()
         tabs.addTab(testing_tab, "Testing")
 
@@ -383,6 +405,9 @@ class SettingsDialog(QDialog):
 
         # Testing settings
         self.start_delay_spin.setValue(self._notification_settings.get("start_delay", 3))
+        self.temp_cutoff_check.setChecked(self._notification_settings.get("ext_temp_cutoff_enabled", False))
+        self.temp_cutoff_spin.setValue(int(self._notification_settings.get("ext_temp_cutoff_c", DEFAULT_LIMIT_C)))
+        self.temp_cutoff_spin.setEnabled(self.temp_cutoff_check.isChecked())
 
         # Apply initial enabled state
         self._update_ntfy_enabled(self.ntfy_enabled_check.isChecked())
@@ -434,6 +459,8 @@ class SettingsDialog(QDialog):
             "notify_test_ended": self.notify_ended_check.isChecked(),
             "notify_test_aborted": self.notify_aborted_check.isChecked(),
             "start_delay": self.start_delay_spin.value(),
+            "ext_temp_cutoff_enabled": self.temp_cutoff_check.isChecked(),
+            "ext_temp_cutoff_c": self.temp_cutoff_spin.value(),
         }
 
     def _update_events_visible(self, _=None) -> None:

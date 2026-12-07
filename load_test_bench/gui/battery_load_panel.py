@@ -24,7 +24,7 @@ from ..automation.resistance_rating import (
 )
 from ..automation.pulse_test import (
     CHECK_DELAY_MS, DEFAULT_PULSE_WIDTH_MS, LOAD_START_TIMEOUT_S, MAX_PULSE_WIDTH_MS, MIN_BASE_CURRENT_A,
-    BELOW_CUTOFF, CHECK_TIMEOUT_S, MIN_PULSE_WIDTH_MS, PASSED, TRIPPED, PulseEstimate, PulseResult,
+    BELOW_CUTOFF, CHECK_TIMEOUT_S, CUTOFF, TEMPERATURE, MIN_PULSE_WIDTH_MS, PASSED, TRIPPED, PulseEstimate, PulseResult,
     estimate_pulse_voltage, fit_resistance,
     min_interval_s, trip_reason,
 )
@@ -781,6 +781,7 @@ class BatteryLoadPanel(QWidget):
         self._pending_pulse_width_ms = self.pulse_width_spin.value()
         self._pulse_cfg = None
         self._pulse_samples = []
+        self._temperature_cutoff = False
 
         # Switch to Abort immediately so user can cancel during start delay
         self.start_btn.setText("Abort")
@@ -1086,6 +1087,8 @@ class BatteryLoadPanel(QWidget):
             return
         _, current, voltage, load_on = sample
         reason = trip_reason(load_on, voltage, current, cfg["base"])
+        if reason == CUTOFF and self._temperature_cutoff:
+            reason = TEMPERATURE  # The app's temperature cutoff switched the load off, not the DL24P
         if reason is not None:
             self._record_pulse_result(TRIPPED, self._current_step, reason, voltage)
             self._finish_test(f"Tripped at pulse {self._current_step}")
@@ -1149,7 +1152,11 @@ class BatteryLoadPanel(QWidget):
             print(f"Battery Load: failed to turn off load on shutdown: {e}")
             return False
 
-    def record_load_off(self) -> None:
+    def note_temperature_cutoff(self) -> None:
+        """MainWindow's temperature cutoff switched the load off: a Pulse test trips on that reason."""
+        self._temperature_cutoff = True
+
+    def record_load_off(self, reason: Optional[str] = None) -> None:
         """MainWindow saw the load switch off during a test: a Pulse test tripped on it."""
         in_pulse = self._pulse_timer.isActive()
         # Stop every timer first: a modal warning below runs the event loop, and a pending
@@ -1175,7 +1182,9 @@ class BatteryLoadPanel(QWidget):
         pulses = max(1, self._current_step + (1 if in_pulse else 0))
         sample = self._latest_sample()
         voltage = sample[2] if sample else None
-        self._record_pulse_result(TRIPPED, pulses, trip_reason(False, voltage, None, 0), voltage)
+        if reason is None and getattr(self, "_temperature_cutoff", False):
+            reason = TEMPERATURE
+        self._record_pulse_result(TRIPPED, pulses, reason or trip_reason(False, voltage, None, 0), voltage)
 
     def _current_ocv(self) -> Optional[float]:
         """Open-circuit voltage from the latest status, if it was polled with the load off.

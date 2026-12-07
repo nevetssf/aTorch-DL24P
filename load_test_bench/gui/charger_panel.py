@@ -751,7 +751,10 @@ class ChargerPanel(QWidget):
             return
 
         # Emit signal that test is starting (triggers logging in main window)
+        self._start_cancelled = False
         self.test_started.emit()
+        if self._start_cancelled:
+            return  # MainWindow did not start it (no connection, or the user cancelled)
 
         # Calculate actual number of steps (divisions + 1)
         self._total_steps = num_divisions + 1
@@ -876,6 +879,7 @@ class ChargerPanel(QWidget):
 
     def _finish_test(self, status: str = "Test Complete"):
         """Clean up when test completes."""
+        self._start_cancelled = True  # Also ends a start still in progress
         # Emit signal that test is stopping (triggers auto-save in main window)
         self.test_stopped.emit()
 

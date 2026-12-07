@@ -36,6 +36,8 @@ from .control_panel import ConnectionType
 from ..data.database import Database
 from ..data.models import TestSession, Reading, active_seconds
 from ..automation.cutoff_check import check_cutoff
+from ..automation.temp_cutoff import DEFAULT_LIMIT_C, TempCutoff, clamp_limit, probe_connected
+from ..automation.pulse_test import TEMPERATURE
 from ..automation.resistance_rating import current_levels, step_resistances
 from ..automation.c_rate_check import MAX_C_RATE_DISCHARGE, estimated_cr_current, check_c_rate
 from ..automation.plausibility import capacity_for_limits
@@ -147,6 +149,7 @@ class MainWindow(QMainWindow):
         self._awaiting_first_status = False  # True after connect, cleared on first response
         self._last_device_voltage = None  # Last voltage reading from device
         self._notification_settings = self._load_notification_settings()
+        self._ext_temp_cutoff = TempCutoff(self._notification_settings.get("ext_temp_cutoff_c", DEFAULT_LIMIT_C))
 
         # Setup
         self._setup_alerts()
@@ -1044,6 +1047,70 @@ class MainWindow(QMainWindow):
                 self._update_test_complete_alert_state(False)
                 self._logging_start_time = None
 
+    def _temp_cutoff_enabled(self) -> bool:
+        return bool(self._notification_settings.get("ext_temp_cutoff_enabled", False))
+
+    def _confirm_temp_probe(self) -> bool:
+        """At Start, before the load is switched on: False if the user cancels a test without a probe.
+
+        Called once per test (not per logging start), so a stepped test or a resume asks no more.
+        """
+        self._ext_temp_cutoff.reset()
+        self._temp_cutoff_tripped = False
+        if not self._temp_cutoff_enabled():
+            return True
+        if self._is_ble():
+            text = ("The temperature cutoff is on, but over Bluetooth the DL24P reports no external "
+                    "temperature.\n\nThe test would run without temperature protection. Use USB for it.")
+        else:
+            status = self.device.last_status if self.device else None
+            temp = getattr(status, "ext_temp_c", None) if status is not None else None
+            if status is None or probe_connected(temp):
+                return True
+            text = ("The temperature cutoff is on, but the external probe seems disconnected "
+                    f"(it reads {temp:.1f} °C, the DL24P's value without a probe).\n\n"
+                    "The test would run without temperature protection. Connect the probe to the "
+                    "DL24P and tape it to the battery.")
+        answer = QMessageBox.warning(
+            self, "Temperature Probe", text + "\n\nStart the test anyway?",
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        return answer == QMessageBox.StandardButton.Ok
+
+    def _check_ext_temp_cutoff(self, status) -> None:
+        """During a test: switch the load off when the external probe reaches the limit."""
+        # Battery Charger pauses logging between steps with the load on: it counts as a test too
+        charger_running = getattr(self.battery_charger_panel, "_test_running", False)
+        if not (self._test_logging or charger_running) or not self._temp_cutoff_enabled():
+            return
+        if not getattr(status, "measurement_valid", True) or not status.load_on:
+            return
+        self._ext_temp_cutoff.limit_c = clamp_limit(
+            self._notification_settings.get("ext_temp_cutoff_c", DEFAULT_LIMIT_C))
+        if not self._ext_temp_cutoff.update(getattr(status, "ext_temp_c", None)):
+            return
+        self._ext_temp_cutoff.reset()
+        self._temp_cutoff_tripped = True  # The load-off detection reports this reason
+        temp, limit = status.ext_temp_c, self._ext_temp_cutoff.limit_c
+        off = False
+        try:
+            off = self.device.turn_off() is not False if self.device else False
+        except Exception as e:
+            print(f"Temperature cutoff: failed to turn off load: {e}")
+        if self.battery_load_panel._test_running:
+            self.battery_load_panel.note_temperature_cutoff()  # A Pulse test records the reason
+        if charger_running:
+            # Its next step would switch the load on again: end the test (saves it)
+            self.battery_charger_panel._abort_test(reason="Temperature Cutoff")
+        # Otherwise the load-off detection ends the running test and saves it
+        message = (f"External temperature {temp:.1f} °C reached the {limit:g} °C cutoff: "
+                   + ("load switched off." if off else "the load could NOT be switched off!"))
+        self.statusbar.showMessage(message)
+        self._send_notification("Load Test Bench", message, event="aborted")
+        QTimer.singleShot(0, lambda: QMessageBox.warning(
+            self, "Temperature Cutoff",
+            message + ("" if off else "\n\nSwitch the load off on the DL24P now.")))
+
     def _start_test_logging(self, test_type: str, name: str) -> None:
         """Start logging for an automated test.
 
@@ -1064,6 +1131,7 @@ class MainWindow(QMainWindow):
             self._current_session = None
 
         self._test_logging = True
+        self._ext_temp_cutoff.reset()
         self._test_over_ble = self._is_ble()  # transport the test runs on (used when saving)
         self._logging_start_time = datetime.now()
         self._current_session = TestSession(
@@ -1684,6 +1752,8 @@ class MainWindow(QMainWindow):
             "notify_test_ended": True,
             "notify_test_aborted": True,
             "start_delay": 3,
+            "ext_temp_cutoff_enabled": False,
+            "ext_temp_cutoff_c": DEFAULT_LIMIT_C,
         }
         if not settings_file.exists():
             return defaults
@@ -2332,8 +2402,12 @@ class MainWindow(QMainWindow):
         # Auto-connect if DL24 device detected and not connected
         if not self.device or not self.device.is_connected:
             if not self._try_auto_connect():
-                self.battery_capacity_panel._update_ui_stopped()
+                # After the panel's own _update_ui_running(), which follows this signal
+                QTimer.singleShot(0, self.battery_capacity_panel._update_ui_stopped)
                 return
+        if not self._confirm_temp_probe():
+            QTimer.singleShot(0, self.battery_capacity_panel._update_ui_stopped)
+            return
 
         # Turn off load first to ensure known starting state
         if self.device and self.device.is_connected:
@@ -2529,6 +2603,9 @@ class MainWindow(QMainWindow):
                 return
             # Auto-connect succeeded, update device reference on panel
             self.battery_load_panel.set_device_and_plot(self.device, self.plot_panel)
+        if not self._confirm_temp_probe():
+            self.battery_load_panel._finish_test("Cancelled")
+            return
 
         # Turn off load first to ensure known starting state
         self.device.turn_off()
@@ -2784,6 +2861,9 @@ class MainWindow(QMainWindow):
             if not self._try_auto_connect():
                 self.charger_panel._finish_test("Connection Failed")
                 return
+        if not self._confirm_temp_probe():
+            self.charger_panel._finish_test("Cancelled")
+            return
 
         # Turn off load first to ensure known starting state
         self.device.turn_off()
@@ -2976,6 +3056,9 @@ class MainWindow(QMainWindow):
             if not self._try_auto_connect():
                 self.battery_charger_panel._abort_test("Connection Failed")
                 return
+        if not self._confirm_temp_probe():
+            self.battery_charger_panel._abort_test("Cancelled")
+            return
 
         # Turn off load first to ensure known starting state
         self.device.turn_off()
@@ -3290,9 +3373,12 @@ class MainWindow(QMainWindow):
         # Auto-connect if DL24 device detected and not connected
         if not self.device or not self.device.is_connected:
             if not self._try_auto_connect():
-                # Reset panel to stopped state since it already called _update_ui_running
-                self.power_bank_panel._update_ui_stopped()
+                # Reset panel to stopped state, after its _update_ui_running() that follows this signal
+                QTimer.singleShot(0, self.power_bank_panel._update_ui_stopped)
                 return
+        if not self._confirm_temp_probe():
+            QTimer.singleShot(0, self.power_bank_panel._update_ui_stopped)
+            return
 
         # Turn off load first to ensure known starting state
         self.device.turn_off()
@@ -4112,6 +4198,7 @@ class MainWindow(QMainWindow):
 
         self.status_panel.update_status(status)
         self.battery_load_panel.update_status(status)
+        self._check_ext_temp_cutoff(status)
 
         # Poll load state during test — abort test if load is off
         # This only applies to automated tests, not manual logging. Only real measurements
@@ -4152,7 +4239,9 @@ class MainWindow(QMainWindow):
 
                     # Stop battery load test if running
                     if bl_was_running:
-                        self.battery_load_panel.record_load_off()  # Pulse test: tripped
+                        # Pulse test: tripped (on the temperature cutoff, if that switched the load off)
+                        self.battery_load_panel.record_load_off(
+                            TEMPERATURE if getattr(self, "_temp_cutoff_tripped", False) else None)
                         self.battery_load_panel._test_timer.stop()
                         self.battery_load_panel.start_btn.setText("Start")
                         self.battery_load_panel.start_btn.setEnabled(True)

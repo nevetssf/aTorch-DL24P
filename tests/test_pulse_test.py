@@ -66,7 +66,14 @@ def panel(monkeypatch):
     p.pulse_width_spin.setValue(300)
     p.v_cutoff_spin.setValue(6.0)
     p.shown = shown
-    return p
+    yield p
+    # A timer left running would fire during a later test (after the message boxes are no longer
+    # patched) and open a modal dialog that blocks the whole test run
+    from PySide6.QtCore import QTimer
+    p._test_running = False
+    for timer in p.findChildren(QTimer):
+        timer.stop()
+    p.deleteLater()
 
 
 class Pack:
@@ -180,6 +187,24 @@ def test_load_off_reported_by_main_window(panel):
     panel.record_load_off()
     result = panel.last_pulse_result
     assert result.result == TRIPPED and result.reason == CUTOFF and result.pulses_done == 1
+
+
+def test_temperature_cutoff_is_the_reason_in_the_pulse_check(panel):
+    from load_test_bench.automation.pulse_test import TEMPERATURE
+    pack = Pack(resistance=0.15)
+    start(panel, pack)
+    panel._run_test_step()
+    panel._pulse_timer.stop()
+    panel._end_pulse()
+    # The app's temperature cutoff switches the load off; the pulse check sees it before MainWindow
+    panel.note_temperature_cutoff()
+    pack.on = False
+    panel._pulse_check_timer.stop()
+    tick(panel, pack, 1.5)
+    panel._check_pulse()
+    result = panel.last_pulse_result
+    assert result.result == TRIPPED and result.reason == TEMPERATURE
+    assert "temperature cutoff" in result.details()
 
 
 # Aurora 2S 1500 mAh, 2026-12-04: 1 A base, 4 A pulses of 300 ms every 3 s (readings averaged ~1 s)
