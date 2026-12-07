@@ -27,15 +27,15 @@ MAX_PLAUSIBLE_C = 150.0
 CONSECUTIVE_READINGS = 2
 
 
-def clamp_limit(limit_c) -> float:
+def clamp_limit(limit_c, min_limit_c: float = MIN_LIMIT_C, default_c: float = DEFAULT_LIMIT_C) -> float:
     """Limit within the allowed range (a stored setting may be older or edited by hand)."""
     try:
         limit_c = float(limit_c)
     except (TypeError, ValueError):
-        return DEFAULT_LIMIT_C
+        return default_c
     if not math.isfinite(limit_c):
-        return DEFAULT_LIMIT_C
-    return min(MAX_LIMIT_C, max(MIN_LIMIT_C, limit_c))
+        return default_c
+    return min(MAX_LIMIT_C, max(min_limit_c, limit_c))
 
 
 def probe_connected(temp_c: Optional[float]) -> bool:
@@ -50,8 +50,10 @@ def probe_connected(temp_c: Optional[float]) -> bool:
 class TempCutoff:
     """Counts consecutive readings at or above the limit."""
 
-    def __init__(self, limit_c: float = DEFAULT_LIMIT_C):
-        self.limit_c = clamp_limit(limit_c)
+    def __init__(self, limit_c: float = DEFAULT_LIMIT_C, min_limit_c: float = MIN_LIMIT_C,
+                 default_c: float = DEFAULT_LIMIT_C):
+        # Below the open-probe value (Monitor), readings close to it still never count
+        self.limit_c = clamp_limit(limit_c, min_limit_c, default_c)
         self._count = 0
 
     def reset(self) -> None:

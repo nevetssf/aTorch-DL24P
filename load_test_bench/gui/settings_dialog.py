@@ -24,14 +24,27 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QFileDialog,
 )
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
 from ..config import get_data_dir, set_data_dir, get_default_data_dir
 from ..alerts.notifier import Notifier
 from ..alerts.conditions import VoltageAlert, TemperatureAlert
 from ..automation.temp_cutoff import DEFAULT_LIMIT_C, MAX_LIMIT_C, MIN_LIMIT_C
+from ..automation import event_command
 from ..protocol.ble_device import BLEDevice
 from ..data.database import Database
+
+
+class _CommandResult(QObject):
+    """Carries the event command test result from its worker thread to the dialog."""
+
+    finished = Signal(object, str)
+
+    def emit_safely(self, code, output: str) -> None:
+        try:
+            self.finished.emit(code, output)
+        except RuntimeError:
+            pass  # The dialog was closed meanwhile
 
 
 class SettingsDialog(QDialog):
@@ -242,6 +255,25 @@ class SettingsDialog(QDialog):
         cutoff_row.addWidget(self.temp_cutoff_spin)
         cutoff_row.addStretch()
         safety_layout.addRow("Ext. temperature", cutoff_row)
+        self.event_command_edit = QLineEdit()
+        self.event_command_edit.setPlaceholderText("e.g. /home/me/bin/charger-off.sh")
+        self.event_command_edit.setToolTip(
+            "Runs on the temperature cutoff of a test and on Monitor events, e.g. to switch off\n"
+            "a smart plug with the charger (the DL24P cannot interrupt an external charger).\n"
+            "Runs without a shell; the event is passed in environment variables:\n"
+            "  ATORCH_EVENT      temp_cutoff, temp_limit, voltage_reached (test: the Test button)\n"
+            "  ATORCH_TEMP_C     probe temperature, ATORCH_LIMIT_C temperature limit\n"
+            "  ATORCH_VOLTAGE_V  voltage, ATORCH_LIMIT_V voltage limit\n"
+            f"Must finish within {event_command.COMMAND_TIMEOUT_S} s. Only works while the app runs.")
+        self.event_command_test_btn = QPushButton("Test")
+        self.event_command_test_btn.setToolTip("Run the command now with ATORCH_EVENT=test")
+        self.event_command_test_btn.clicked.connect(self._test_event_command)
+        self._command_result = _CommandResult(self)
+        self._command_result.finished.connect(self._on_event_command_tested)
+        command_row = QHBoxLayout()
+        command_row.addWidget(self.event_command_edit, 1)
+        command_row.addWidget(self.event_command_test_btn)
+        safety_layout.addRow("Event command", command_row)
         testing_layout.addWidget(safety_group)
         testing_layout.addStretch()
         tabs.addTab(testing_tab, "Testing")
@@ -408,6 +440,7 @@ class SettingsDialog(QDialog):
         self.temp_cutoff_check.setChecked(self._notification_settings.get("ext_temp_cutoff_enabled", False))
         self.temp_cutoff_spin.setValue(int(self._notification_settings.get("ext_temp_cutoff_c", DEFAULT_LIMIT_C)))
         self.temp_cutoff_spin.setEnabled(self.temp_cutoff_check.isChecked())
+        self.event_command_edit.setText(self._notification_settings.get("event_command", ""))
 
         # Apply initial enabled state
         self._update_ntfy_enabled(self.ntfy_enabled_check.isChecked())
@@ -461,7 +494,31 @@ class SettingsDialog(QDialog):
             "start_delay": self.start_delay_spin.value(),
             "ext_temp_cutoff_enabled": self.temp_cutoff_check.isChecked(),
             "ext_temp_cutoff_c": self.temp_cutoff_spin.value(),
+            "event_command": self.event_command_edit.text().strip(),
         }
+
+    def _test_event_command(self) -> None:
+        """Run the event command now in the background (device statuses keep being processed)."""
+        command = self.event_command_edit.text().strip()
+        try:
+            event_command.run_command_async(
+                command, event_command.TEST, timeout=15,
+                on_done=lambda code, output: self._command_result.emit_safely(code, output))
+        except (ValueError, OSError) as e:
+            QMessageBox.warning(self, "Event Command", f"The command could not be started:\n{e}")
+            return
+        self.event_command_test_btn.setEnabled(False)
+        self.event_command_test_btn.setText("Running...")
+
+    def _on_event_command_tested(self, code, output: str) -> None:
+        self.event_command_test_btn.setEnabled(True)
+        self.event_command_test_btn.setText("Test")
+        result = "timed out (killed)" if code is None else f"exit code {code}"
+        text = f"The command finished: {result}." + (f"\n\nOutput:\n{output[-800:]}" if output else "")
+        if code == 0:
+            QMessageBox.information(self, "Event Command", text)
+        else:
+            QMessageBox.warning(self, "Event Command", text)
 
     def _update_events_visible(self, _=None) -> None:
         """Show/hide Events group based on whether any push service is enabled."""

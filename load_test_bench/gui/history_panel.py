@@ -39,6 +39,7 @@ class HistoryPanel(QWidget):
         "battery_charger": "Battery Charger",
         "charger": "Charger Load",
         "power_bank": "Power Bank Capacity",
+        "monitor": "Monitor",
     }
 
     # Column indices
