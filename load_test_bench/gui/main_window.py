@@ -38,6 +38,7 @@ from ..data.models import TestSession, Reading, active_seconds
 from ..automation.cutoff_check import check_cutoff
 from ..automation.temp_cutoff import DEFAULT_LIMIT_C, TempCutoff, clamp_limit, probe_connected
 from ..automation.temp_compensation import battery_temperature, loaded_temperature
+from ..automation.hppc import BASE as HPPC_BASE, PULSE as HPPC_PULSE, HppcRunner
 from ..automation.pulse_test import TEMPERATURE
 from ..automation.event_command import TEMP_CUTOFF, TEMP_LIMIT, VOLTAGE_REACHED, run_command_async
 from ..automation.resistance_rating import current_levels, step_resistances
@@ -161,6 +162,8 @@ class MainWindow(QMainWindow):
         self._ext_temp_cutoff = TempCutoff(self._notification_settings.get("ext_temp_cutoff_c", DEFAULT_LIMIT_C))
         self._monitor_running = False  # Monitor tab: logging with the load off
         self._monitor_load_warned = False
+        self._hppc = None  # Resistance check of the running capacity test
+        self._hppc_config_used = None  # Its settings, saved with the results
 
         # Setup
         self._setup_alerts()
@@ -1192,6 +1195,51 @@ class MainWindow(QMainWindow):
         dialog.raise_()
         dialog.activateWindow()
 
+    def _step_hppc(self, status) -> None:
+        """Resistance check of a capacity test: switch between the test and the pulse current."""
+        import time as _time
+        runner = self._hppc
+        count = len(runner.points)
+        action = runner.update(_time.monotonic(), status.capacity_mah, status.current_a, status.voltage_v)
+        for point in runner.points[count:]:
+            self.battery_capacity_panel.add_hppc_point(point)
+        if action is None:
+            return
+        current = runner.pulse_a if action == HPPC_PULSE else runner.base_a
+        if self._set_current_checked(current):
+            return
+        # A failed command may still have reached the DL24P (e.g. only the reply timed out):
+        # make sure the test current is set again, else switch the load off
+        runner.in_pulse = False
+        runner.done = True  # No point from this pulse, no further pulses
+        if self._set_current_checked(runner.base_a) or self._set_current_checked(runner.base_a):
+            self.statusbar.showMessage("Resistance check stopped: the DL24P did not accept a current change")
+            return
+        off = False
+        for _ in range(2):
+            try:
+                off = self.device.turn_off() is not False
+            except Exception as e:
+                print(f"Resistance check: turn_off failed: {e}")
+            if off:
+                break
+        if off:
+            message = ("Resistance check: the test current could not be set again, so the load was switched "
+                       "off (the test ends).")
+        else:
+            message = (f"Resistance check: the test current could not be set again and the load could NOT be "
+                       f"switched off: it may still draw up to {runner.pulse_a:g} A. Switch it off on the "
+                       "DL24P now.")
+        self.statusbar.showMessage(message)
+        QTimer.singleShot(0, lambda: QMessageBox.warning(self, "Resistance Check", message))
+
+    def _set_current_checked(self, current: float) -> bool:
+        try:
+            return self.device.set_current(current) is not False
+        except Exception as e:
+            print(f"Resistance check: set_current({current}) failed: {e}")
+            return False
+
     def _test_active(self) -> bool:
         """A test (or its start countdown) is running: loading a saved file would replace its data."""
         if self._test_logging or self._monitor_running:
@@ -1359,6 +1407,13 @@ class MainWindow(QMainWindow):
         automatically so the user's log switch continues working.
         """
         self._test_logging = False
+        if self._hppc is not None and self._hppc.in_pulse and self.device is not None:
+            # Ended during a pulse: the device must not keep the pulse current for the next Load On
+            try:
+                self.device.set_current(self._hppc.base_a)
+            except Exception as e:
+                print(f"Resistance check: could not restore the test current: {e}")
+        self._hppc = None  # No pulse may follow the end of the test
         if self._current_session:
             self.database.commit()
             self._current_session.end_time = datetime.now()
@@ -1659,8 +1714,12 @@ class MainWindow(QMainWindow):
             if not filename:
                 filename = self.battery_capacity_panel.generate_test_filename()
 
+        points = self.battery_capacity_panel.hppc_points
+        summary_extra = {"hppc": [p.to_dict() for p in points]} if points else None
+        # The settings the check actually ran with (None: it did not run), not the current widgets
+        test_config["hppc"] = self._hppc_config_used
         result = self._write_test_json(filename, test_config, battery_info,
-                                       list(self._accumulated_readings))
+                                       list(self._accumulated_readings), summary_extra=summary_extra)
         if result is None:
             self.statusbar.showMessage("Failed to save test data")
         return result
@@ -2170,6 +2229,9 @@ class MainWindow(QMainWindow):
             battery_info = data.get("battery_info", {})
             if battery_info:
                 self.battery_capacity_panel.set_battery_info(battery_info)
+            self.battery_capacity_panel.set_hppc_points((data.get("summary") or {}).get("hppc"))
+            self.battery_capacity_panel.set_hppc_config(test_config.get("hppc"))
+            self._hppc_config_used = test_config.get("hppc")  # Save writes the loaded file's settings back
 
             # Update filename
             self.battery_capacity_panel.filename_edit.setText(Path(file_path).name)
@@ -2657,6 +2719,15 @@ class MainWindow(QMainWindow):
             self.control_panel.resistance_spin.setValue(value)
             self.device.set_resistance(value)
             mode_str = f"{value}Ω"
+
+        # Resistance check: pulses during the test (CC only, needs current control and the nominal capacity)
+        self._hppc = None
+        hppc = self.battery_capacity_panel.hppc_config() if discharge_type == 0 and not self._is_ble() else None
+        nominal = self.battery_capacity_panel.get_battery_info().get("nominal_capacity_mah") or 0
+        if hppc is not None and nominal > 0 and hppc["pulse_a"] > value:
+            self._hppc = HppcRunner(nominal, hppc["step_pct"], value, hppc["pulse_a"], hppc["pulse_s"],
+                                    voltage_cutoff)
+        self._hppc_config_used = hppc if self._hppc is not None else None  # Saved with the results
 
         # Set voltage cutoff in control panel and device
         self.control_panel.cutoff_spin.setValue(voltage_cutoff)
@@ -4417,8 +4488,12 @@ class MainWindow(QMainWindow):
             if (status.load_on and getattr(status, "measurement_valid", True)
                     and (status.current_a or 0) > 0.01):  # Same readings as loaded_temperature
                 self.battery_capacity_panel.add_battery_temperature(getattr(status, "ext_temp_c", None))
+            if self._hppc is not None and status.load_on and getattr(status, "measurement_valid", True):
+                self._step_hppc(status)
+            # Readings during a resistance-check pulse do not count in the median voltage
+            in_pulse = self._hppc is not None and self._hppc.in_pulse
             self.battery_capacity_panel.update_test_progress(elapsed, status.capacity_mah,
-                                                      status.voltage_v, status.energy_wh)
+                                                      0.0 if in_pulse else status.voltage_v, status.energy_wh)
             self.power_bank_panel.update_test_progress(elapsed, status.capacity_mah,
                                                       status.voltage_v, status.energy_wh, status.current_a)
 

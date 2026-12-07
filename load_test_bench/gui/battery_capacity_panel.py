@@ -42,7 +42,8 @@ from .battery_info_widget import (
 from .cutoff_warning import (
     confirm_balanced, confirm_ble_current, confirm_c_rate, confirm_cr_current, confirm_cutoff,
 )
-from ..automation.c_rate_check import MAX_C_RATE_DISCHARGE
+from ..automation.c_rate_check import MAX_C_RATE_DISCHARGE, MAX_C_RATE_SHORT_TEST
+from ..automation.hppc import DEFAULT_PULSE_S, DEFAULT_STEP_PCT, MAX_PULSE_S, MIN_PULSE_S, HppcPoint
 from .ble_mode import SETPOINT_NOTICE, ble_notice
 
 
@@ -249,6 +250,42 @@ class BatteryCapacityPanel(QWidget):
 
         params_panel_layout.addWidget(self.time_limit_group)
 
+        # Resistance during the test: a short pulse every few % of the capacity (HPPC-like)
+        self.hppc_group = QGroupBox("Resistance Check")
+        self.hppc_group.setCheckable(True)
+        self.hppc_group.setChecked(False)
+        self.hppc_group.setToolTip(
+            "Measures the resistance during the test: every few % of the nominal capacity the current\n"
+            "is raised to the pulse current for a few seconds. Aged cells mainly show a rising\n"
+            "resistance at a low state of charge. CC tests only; needs the nominal capacity.\n"
+            "Pulses stop near the end so they do not trigger the cutoff early.")
+        hppc_inner = QHBoxLayout(self.hppc_group)
+        hppc_inner.setContentsMargins(6, 6, 6, 6)
+        hppc_inner.addWidget(QLabel("Every"))
+        self.hppc_step_spin = QSpinBox()
+        self.hppc_step_spin.setRange(5, 50)
+        self.hppc_step_spin.setSingleStep(5)
+        self.hppc_step_spin.setValue(DEFAULT_STEP_PCT)
+        self.hppc_step_spin.setSuffix("%")
+        self.hppc_step_spin.setToolTip("Pulse every this much of the nominal capacity")
+        hppc_inner.addWidget(self.hppc_step_spin)
+        self.hppc_pulse_spin = QDoubleSpinBox()
+        self.hppc_pulse_spin.setRange(0.05, 20.0)
+        self.hppc_pulse_spin.setDecimals(2)
+        self.hppc_pulse_spin.setSingleStep(0.1)
+        self.hppc_pulse_spin.setValue(1.0)
+        self.hppc_pulse_spin.setSuffix(" A")
+        self.hppc_pulse_spin.setToolTip("Pulse current (above the test current; e.g. 1C)")
+        hppc_inner.addWidget(self.hppc_pulse_spin)
+        self.hppc_seconds_spin = QSpinBox()
+        self.hppc_seconds_spin.setRange(MIN_PULSE_S, MAX_PULSE_S)
+        self.hppc_seconds_spin.setValue(DEFAULT_PULSE_S)
+        self.hppc_seconds_spin.setSuffix("s")
+        self.hppc_seconds_spin.setToolTip("Pulse length")
+        hppc_inner.addWidget(self.hppc_seconds_spin)
+        self.hppc_points = []  # HppcPoint of the running or last loaded test
+        params_panel_layout.addWidget(self.hppc_group)
+
         # Add parameters panel to config layout
         config_layout.addWidget(params_panel)
 
@@ -356,6 +393,16 @@ class BatteryCapacityPanel(QWidget):
         self.summary_table.setFixedHeight(table_height)
 
         summary_layout.addWidget(self.summary_table)
+
+        # Results of the optional parts of the test (outside their settings, which are locked during a test)
+        self.results_row = QHBoxLayout()
+        self.results_row.addStretch()
+        self.hppc_show_btn = QPushButton("R vs SoC")
+        self.hppc_show_btn.setToolTip("Resistance by state of charge measured by the last test")
+        self.hppc_show_btn.setEnabled(False)
+        self.hppc_show_btn.clicked.connect(self._show_hppc)
+        self.results_row.addWidget(self.hppc_show_btn)
+        summary_layout.addLayout(self.results_row)
         control_layout.addWidget(summary_group)
 
         control_layout.addStretch()
@@ -606,6 +653,19 @@ class BatteryCapacityPanel(QWidget):
             else:
                 if self.type_combo.currentIndex() == 0:  # CC
                     ok = confirm_c_rate(self, self.value_spin.value(), battery_info, MAX_C_RATE_DISCHARGE)
+                    hppc = self.hppc_config()
+                    if ok and hppc is not None:
+                        if hppc["pulse_a"] <= self.value_spin.value():
+                            QMessageBox.warning(self, "Resistance Check",
+                                                "The pulse current must be higher than the test current.")
+                            return
+                        if not (battery_info.get("nominal_capacity_mah") or 0) > 0:
+                            QMessageBox.warning(self, "Resistance Check",
+                                                "The resistance check needs the nominal capacity in Battery Info "
+                                                "(the pulses are spaced by it).")
+                            return
+                        ok = confirm_c_rate(self, hppc["pulse_a"], battery_info, MAX_C_RATE_SHORT_TEST,
+                                            note="\n\n(Pulse current of the resistance check.)")
                 else:  # CR
                     ok = confirm_cr_current(self, self.value_spin.value(), battery_info,
                                             MAX_C_RATE_DISCHARGE, self.live_voltage_provider)
@@ -650,6 +710,7 @@ class BatteryCapacityPanel(QWidget):
         self._update_c_rate_buttons()
         self.params_form.labelForField(self.cutoff_spin).setText("SW Cutoff" if enabled else "Cutoff")
         self.time_limit_group.setTitle("SW Time Limit" if enabled else "Time Limit")
+        self.hppc_group.setVisible(not enabled)  # Needs current control
         self.apply_btn.setToolTip(
             "Apply cutoff and time limit (enforced by the app over Bluetooth)" if enabled
             else "Apply test settings to device without starting test")
@@ -730,6 +791,7 @@ class BatteryCapacityPanel(QWidget):
         self._voltage_readings = []
         self._battery_temps = []
         self._battery_temp_c = None
+        self.set_hppc_points([])
         self.summary_compensated_item.setText("--")
         self.summary_runtime_item.setText("--")
         self.summary_voltage_item.setText("--")
@@ -791,6 +853,8 @@ class BatteryCapacityPanel(QWidget):
             self.hours_spin.setEnabled(False)
             self.minutes_spin.setEnabled(False)
         self.start_delay_spin.setEnabled(enabled)
+        for w in (self.hppc_group, self.hppc_step_spin, self.hppc_pulse_spin, self.hppc_seconds_spin):
+            w.setEnabled(enabled)
         self.battery_info_widget.set_inputs_enabled(enabled)
         self.autosave_checkbox.setEnabled(enabled)
         self.filename_edit.setEnabled(enabled)
@@ -1344,7 +1408,50 @@ class BatteryCapacityPanel(QWidget):
             "timed": self.timed_checkbox.isChecked(),
             "duration_seconds": self.duration_spin.value() if self.timed_checkbox.isChecked() else 0,
             "start_delay": self.start_delay_spin.value(),
+            "hppc": self.hppc_config(),
         }
+
+    def hppc_config(self) -> Optional[dict]:
+        """Resistance check settings, None if off (or not possible: CR test, Bluetooth)."""
+        if (not self.hppc_group.isChecked() or self.type_combo.currentIndex() != 0
+                or getattr(self, "_ble_mode", False)):
+            return None
+        return {"step_pct": self.hppc_step_spin.value(), "pulse_a": self.hppc_pulse_spin.value(),
+                "pulse_s": self.hppc_seconds_spin.value()}
+
+    def set_hppc_config(self, config) -> None:
+        """Settings of a loaded test's resistance check (None = it did not run)."""
+        if not isinstance(config, dict):
+            self.hppc_group.setChecked(False)
+            return
+        self.hppc_group.setChecked(True)
+        try:
+            self.hppc_step_spin.setValue(int(config.get("step_pct", DEFAULT_STEP_PCT)))
+            self.hppc_pulse_spin.setValue(float(config.get("pulse_a", self.hppc_pulse_spin.value())))
+            self.hppc_seconds_spin.setValue(int(config.get("pulse_s", DEFAULT_PULSE_S)))
+        except (TypeError, ValueError):
+            pass
+
+    def add_hppc_point(self, point: HppcPoint) -> None:
+        self.hppc_points.append(point)
+        self.hppc_show_btn.setEnabled(True)
+        self.hppc_show_btn.setToolTip(self._hppc_text())
+
+    def set_hppc_points(self, points) -> None:
+        """Points of a loaded test (dicts or HppcPoint); empty clears."""
+        self.hppc_points = [p if isinstance(p, HppcPoint) else HppcPoint.from_dict(p) for p in points or []]
+        self.hppc_points = [p for p in self.hppc_points if p is not None]
+        self.hppc_show_btn.setEnabled(bool(self.hppc_points))
+        self.hppc_show_btn.setToolTip(self._hppc_text() if self.hppc_points
+                                      else "Resistance by state of charge measured by the last test")
+
+    def _hppc_text(self) -> str:
+        return "\n".join(f"{p.soc_pct:3.0f} %: {p.resistance_ohm * 1000:.0f} mΩ at {p.base_v:.2f} V"
+                         for p in self.hppc_points)
+
+    def _show_hppc(self) -> None:
+        from .hppc_dialog import HppcDialog
+        HppcDialog(self.hppc_points, self).exec()
 
     def get_battery_info(self) -> dict:
         """Get current battery info as a dictionary.
@@ -1409,6 +1516,10 @@ class BatteryCapacityPanel(QWidget):
         self.minutes_spin.valueChanged.connect(self._on_settings_changed)
         self.start_delay_spin.valueChanged.connect(self._on_settings_changed)
         self.test_presets_combo.currentIndexChanged.connect(self._on_settings_changed)
+        self.hppc_group.toggled.connect(self._on_settings_changed)
+        self.hppc_step_spin.valueChanged.connect(self._on_settings_changed)
+        self.hppc_pulse_spin.valueChanged.connect(self._on_settings_changed)
+        self.hppc_seconds_spin.valueChanged.connect(self._on_settings_changed)
 
         # Battery Info fields (handled by widget's settings_changed signal)
         self.battery_info_widget.settings_changed.connect(self._on_settings_changed)
@@ -1438,6 +1549,10 @@ class BatteryCapacityPanel(QWidget):
                 "duration": self.duration_spin.value(),
                 "start_delay": self.start_delay_spin.value(),
                 "preset": self.test_presets_combo.currentText(),
+                "hppc_enabled": self.hppc_group.isChecked(),
+                "hppc_step_pct": self.hppc_step_spin.value(),
+                "hppc_pulse_a": self.hppc_pulse_spin.value(),
+                "hppc_pulse_s": self.hppc_seconds_spin.value(),
             },
             "battery_info": battery_info,
             "autosave": self.autosave_checkbox.isChecked(),
@@ -1479,6 +1594,10 @@ class BatteryCapacityPanel(QWidget):
                 self._sync_hours_minutes()
             if "start_delay" in test_config:
                 self.start_delay_spin.setValue(test_config["start_delay"])
+            self.hppc_group.setChecked(bool(test_config.get("hppc_enabled", False)))
+            self.hppc_step_spin.setValue(int(test_config.get("hppc_step_pct", DEFAULT_STEP_PCT)))
+            self.hppc_pulse_spin.setValue(float(test_config.get("hppc_pulse_a", 1.0)))
+            self.hppc_seconds_spin.setValue(int(test_config.get("hppc_pulse_s", DEFAULT_PULSE_S)))
             if "preset" in test_config and test_config["preset"]:
                 index = self.test_presets_combo.findText(test_config["preset"])
                 if index >= 0:
