@@ -20,8 +20,9 @@ from ..automation.cutoff_check import check_cutoff
 from ..automation.c_rate_check import check_c_rate
 from ..automation.plausibility import capacity_for_limits
 from ..automation.resistance_rating import (
-    rate_resistance, current_levels, step_resistances, Rating, OK, WARNING, BAD,
+    rate_resistance, current_levels, step_resistances, Rating, OK, WARNING, BAD, MIN_R_SQUARED,
 )
+from ..automation.temp_compensation import compensation_note, loaded_temperature, resistance_at_reference
 from ..automation.pulse_test import (
     CHECK_DELAY_MS, DEFAULT_PULSE_WIDTH_MS, LOAD_START_TIMEOUT_S, MAX_PULSE_WIDTH_MS, MIN_BASE_CURRENT_A,
     BELOW_CUTOFF, CHECK_TIMEOUT_S, CUTOFF, TEMPERATURE, MIN_PULSE_WIDTH_MS, PASSED, TRIPPED, PulseEstimate, PulseResult,
@@ -290,12 +291,15 @@ class BatteryLoadPanel(QWidget):
         summary_layout = QVBoxLayout(summary_group)
         summary_layout.setContentsMargins(6, 0, 6, 6)
 
-        self.summary_table = QTableWidget(1, 6)
+        self.summary_table = QTableWidget(1, 7)
         # Short headers (the panel is narrow); full meaning in the tooltips
-        self.summary_table.setHorizontalHeaderLabels(["Time", "Type", "Range", "R", "R²", "Rating"])
+        self.summary_table.setHorizontalHeaderLabels(["Time", "Type", "Range", "R", "R²", "Rating", "R@25°C"])
         for col, tip in enumerate(["Run time (load on)", "Load type", "Load range",
                                    "Resistance of battery and leads (V-I fit)",
-                                   "Fit quality of the V-I line", "Battery resistance rating"]):
+                                   "Fit quality of the V-I line", "Battery resistance rating",
+                                   "Resistance converted to 25 °C from the battery temperature (external probe "
+                                   "taped to the battery; typical model, approximate). Makes tests at different "
+                                   "room temperatures comparable."]):
             self.summary_table.horizontalHeaderItem(col).setToolTip(tip)
         self.summary_table.verticalHeader().setVisible(False)
         self.summary_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -305,7 +309,7 @@ class BatteryLoadPanel(QWidget):
 
         # Set all columns to stretch equally
         header = self.summary_table.horizontalHeader()
-        for col in range(6):
+        for col in range(7):
             header.setSectionResizeMode(col, QHeaderView.Stretch)
 
         # Make the single row taller
@@ -318,11 +322,12 @@ class BatteryLoadPanel(QWidget):
         self.summary_resistance_item = QTableWidgetItem("--")
         self.summary_rsquared_item = QTableWidgetItem("--")
         self.summary_rating_item = QTableWidgetItem("--")
+        self.summary_compensated_item = QTableWidgetItem("--")
 
         # Center align all values
         for item in [self.summary_runtime_item, self.summary_loadtype_item,
                      self.summary_loadrange_item, self.summary_resistance_item,
-                     self.summary_rsquared_item, self.summary_rating_item]:
+                     self.summary_rsquared_item, self.summary_rating_item, self.summary_compensated_item]:
             item.setTextAlignment(Qt.AlignCenter)
 
         self.summary_table.setItem(0, 0, self.summary_runtime_item)
@@ -331,6 +336,7 @@ class BatteryLoadPanel(QWidget):
         self.summary_table.setItem(0, 3, self.summary_resistance_item)
         self.summary_table.setItem(0, 4, self.summary_rsquared_item)
         self.summary_table.setItem(0, 5, self.summary_rating_item)
+        self.summary_table.setItem(0, 6, self.summary_compensated_item)
 
         # Set fixed height to prevent scrolling
         table_height = self.summary_table.horizontalHeader().height() + self.summary_table.rowHeight(0) + 2
@@ -887,6 +893,7 @@ class BatteryLoadPanel(QWidget):
         self.summary_loadrange_item.setText(_format_range(min_val, max_val, unit))
         self.summary_resistance_item.setText("--")
         self.summary_rsquared_item.setText("--")
+        self.summary_compensated_item.setText("--")
         self._set_rating(None)
 
         if load_type == "Pulse":
@@ -1599,7 +1606,7 @@ class BatteryLoadPanel(QWidget):
                            max_voltage_v: float = None, battery_info: dict = None,
                            completed: bool = None, max_current_a: float = None,
                            levels: int = None, steps: list = None, pulse_result=None,
-                           samples: list = None):
+                           samples: list = None, battery_temp_c: float = None):
         """Update the test summary table with results.
 
         Args:
@@ -1618,7 +1625,22 @@ class BatteryLoadPanel(QWidget):
             steps: Resistance of each step against the open-circuit voltage (see step_resistances)
             pulse_result: PulseResult (or its dict) of a Pulse test; None if it was aborted
             samples: (current, voltage) readings, for the Pulse test's voltage estimate
+            battery_temp_c: Battery temperature from the external probe, for R at 25 °C
         """
+        technology = (battery_info or self.get_battery_info() or {}).get("technology", "")
+        # Like the rating (and Battery History): only a reliable current sweep
+        reliable = (load_type == "Current" and r_squared is not None and r_squared >= MIN_R_SQUARED)
+        compensated = resistance_at_reference(resistance_ohm, battery_temp_c, technology) if reliable else None
+        if compensated is not None:
+            self.summary_compensated_item.setText(f"{compensated:.3f} Ω")
+            self.summary_compensated_item.setToolTip(
+                f"Battery at {battery_temp_c:.1f} °C (median of the external probe). Converted to 25 °C with a "
+                "typical model; approximate.")
+        else:
+            self.summary_compensated_item.setText("--")
+            self.summary_compensated_item.setToolTip(
+                compensation_note(resistance_ohm if reliable else None, battery_temp_c,
+                                  "reliable current-sweep resistance"))
         runtime_str = _format_duration(runtime_s)
         self.summary_runtime_item.setText(runtime_str)
 
@@ -1783,6 +1805,7 @@ class BatteryLoadPanel(QWidget):
                 steps=step_resistances((r.get("current_a"), r.get("voltage_v")) for r in readings),
                 pulse_result=summary.get("pulse_result"),
                 samples=[(r.get("current_a"), r.get("voltage_v")) for r in readings],
+                battery_temp_c=loaded_temperature(readings),
             )
         except Exception as e:
             print(f"Warning: Could not update Test Summary: {e}")

@@ -32,6 +32,9 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Slot, Signal, QTimer
 
 from ..automation.test_runner import TestRunner, TestProgress, TestState
+from ..automation.temp_compensation import (
+    battery_temperature, capacity_at_reference, compensation_note, loaded_temperature,
+)
 from ..data.database import Database
 from .battery_info_widget import (
     BatteryInfoWidget, DEFAULT_PRESET_FILES, USER_PRESETS_CATEGORY, preset_names,
@@ -312,8 +315,9 @@ class BatteryCapacityPanel(QWidget):
         summary_layout = QVBoxLayout(summary_group)
         summary_layout.setContentsMargins(6, 0, 6, 6)
 
-        self.summary_table = QTableWidget(1, 4)
-        self.summary_table.setHorizontalHeaderLabels(["Run Time", "Median V", "Capacity", "Energy"])
+        self.summary_table = QTableWidget(1, 5)
+        self.summary_table.setHorizontalHeaderLabels(["Run Time", "Median V", "Capacity", "Energy", "At 25 °C"])
+        self.summary_table.horizontalHeaderItem(4).setToolTip("Capacity converted to 25 °C from the battery temperature (external probe taped to the battery; typical model, approximate). Makes tests at different room temperatures comparable.")
         self.summary_table.verticalHeader().setVisible(False)
         self.summary_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.summary_table.setSelectionMode(QTableWidget.NoSelection)
@@ -321,7 +325,7 @@ class BatteryCapacityPanel(QWidget):
         self.summary_table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
         # Set all columns to stretch equally
-        for col in range(4):
+        for col in range(5):
             self.summary_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.Stretch)
 
         # Make the single row taller
@@ -332,16 +336,20 @@ class BatteryCapacityPanel(QWidget):
         self.summary_voltage_item = QTableWidgetItem("--")
         self.summary_capacity_item = QTableWidgetItem("--")
         self.summary_energy_item = QTableWidgetItem("--")
+        self.summary_compensated_item = QTableWidgetItem("--")
+        self._battery_temps = []  # External probe readings of the running test
+        self._battery_temp_c = None  # Their median (recomputed now and then)
 
         # Center align all values
         for item in [self.summary_runtime_item, self.summary_voltage_item,
-                     self.summary_capacity_item, self.summary_energy_item]:
+                     self.summary_capacity_item, self.summary_energy_item, self.summary_compensated_item]:
             item.setTextAlignment(Qt.AlignCenter)
 
         self.summary_table.setItem(0, 0, self.summary_runtime_item)
         self.summary_table.setItem(0, 1, self.summary_voltage_item)
         self.summary_table.setItem(0, 2, self.summary_capacity_item)
         self.summary_table.setItem(0, 3, self.summary_energy_item)
+        self.summary_table.setItem(0, 4, self.summary_compensated_item)
 
         # Set fixed height to prevent scrolling
         table_height = self.summary_table.horizontalHeader().height() + self.summary_table.rowHeight(0) + 2
@@ -720,6 +728,9 @@ class BatteryCapacityPanel(QWidget):
 
         # Reset voltage readings and summary for new test
         self._voltage_readings = []
+        self._battery_temps = []
+        self._battery_temp_c = None
+        self.summary_compensated_item.setText("--")
         self.summary_runtime_item.setText("--")
         self.summary_voltage_item.setText("--")
         self.summary_capacity_item.setText("--")
@@ -904,6 +915,29 @@ class BatteryCapacityPanel(QWidget):
 
         # Energy (always in Wh since battery energies are typically in this range)
         self.summary_energy_item.setText(f"{energy_wh:.2f} Wh")
+        # The median over a long test is costly: recompute it every 30 readings only
+        temps = self._battery_temps
+        if len(temps) < 30 or len(temps) % 30 == 0 or self._battery_temp_c is None:
+            self._battery_temp_c = battery_temperature(temps)
+        self._show_compensated(capacity_mah, self._battery_temp_c)
+
+    def add_battery_temperature(self, temp_c) -> None:
+        """External probe reading while the test draws current (MainWindow, during a test)."""
+        if self.start_btn.text() == "Abort":
+            self._battery_temps.append(temp_c)
+
+    def _show_compensated(self, capacity_mah, temp_c) -> None:
+        technology = self.battery_info_widget.get_battery_info().get("technology", "")
+        compensated = capacity_at_reference(capacity_mah, temp_c, technology)
+        if compensated is None:
+            self.summary_compensated_item.setText("--")
+            self.summary_compensated_item.setToolTip(compensation_note(capacity_mah, temp_c, "capacity"))
+            return
+        text = f"{compensated / 1000:.3f} Ah" if compensated >= 1000 else f"{compensated:.0f} mAh"
+        self.summary_compensated_item.setText(text)
+        self.summary_compensated_item.setToolTip(
+            f"Battery at {temp_c:.1f} °C (median of the external probe). Converted to 25 °C with a "
+            "typical model; approximate.")
 
     def _update_summary_from_readings(self, readings: list) -> None:
         """Update test summary from loaded readings.
@@ -911,9 +945,14 @@ class BatteryCapacityPanel(QWidget):
         Args:
             readings: List of reading dictionaries from loaded JSON
         """
+        self.summary_compensated_item.setText("--")  # Never keep the previous test's value
         if not readings:
             print("DEBUG: No readings provided")
             return
+        try:
+            self._show_compensated(readings[-1].get("capacity_mah", 0), loaded_temperature(readings))
+        except Exception as e:
+            print(f"Capacity at 25 °C: {e}")
 
         print(f"DEBUG: Updating summary from {len(readings)} readings")
         print(f"DEBUG: First reading keys: {readings[0].keys() if readings else 'None'}")

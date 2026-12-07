@@ -37,6 +37,7 @@ from ..data.database import Database
 from ..data.models import TestSession, Reading, active_seconds
 from ..automation.cutoff_check import check_cutoff
 from ..automation.temp_cutoff import DEFAULT_LIMIT_C, TempCutoff, clamp_limit, probe_connected
+from ..automation.temp_compensation import battery_temperature, loaded_temperature
 from ..automation.pulse_test import TEMPERATURE
 from ..automation.event_command import TEMP_CUTOFF, TEMP_LIMIT, VOLTAGE_REACHED, run_command_async
 from ..automation.resistance_rating import current_levels, step_resistances
@@ -2315,6 +2316,7 @@ class MainWindow(QMainWindow):
                     max_current_a=max((r.get("current_a") or 0 for r in readings), default=None),
                     levels=current_levels(r.get("current_a") for r in readings),
                     steps=step_resistances((r.get("current_a"), r.get("voltage_v")) for r in readings),
+                    battery_temp_c=loaded_temperature(readings),
                     pulse_result=summary.get("pulse_result"),
                     samples=[(r.get("current_a"), r.get("voltage_v")) for r in readings],
                 )
@@ -2943,6 +2945,8 @@ class MainWindow(QMainWindow):
             levels=current_levels(r.current_a for r in self._accumulated_readings),
             steps=step_resistances((r.current_a, r.voltage_v) for r in self._accumulated_readings),
             pulse_result=self.battery_load_panel.last_pulse_result,
+            battery_temp_c=battery_temperature(r.ext_temp_c for r in self._accumulated_readings
+                                               if (r.current_a or 0) > 0.01),
             samples=[(r.current_a, r.voltage_v) for r in self._accumulated_readings],
         )
 
@@ -4410,6 +4414,9 @@ class MainWindow(QMainWindow):
         # Update test progress bar in automation panel
         if self._test_logging:
             elapsed = self.plot_panel.get_elapsed_time()
+            if (status.load_on and getattr(status, "measurement_valid", True)
+                    and (status.current_a or 0) > 0.01):  # Same readings as loaded_temperature
+                self.battery_capacity_panel.add_battery_temperature(getattr(status, "ext_temp_c", None))
             self.battery_capacity_panel.update_test_progress(elapsed, status.capacity_mah,
                                                       status.voltage_v, status.energy_wh)
             self.power_bank_panel.update_test_progress(elapsed, status.capacity_mah,

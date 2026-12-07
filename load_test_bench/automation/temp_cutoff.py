@@ -42,6 +42,10 @@ def probe_connected(temp_c: Optional[float]) -> bool:
     """True if the reading looks like a connected probe (not the open-probe value or nonsense)."""
     if temp_c is None or not math.isfinite(temp_c):
         return False
+    if temp_c == 0:
+        # Placeholder of sources without an external temperature (Bluetooth report, a HID status
+        # without counters, older saved readings); a real probe reads milli-°C, never exactly 0
+        return False
     if not MIN_PLAUSIBLE_C < temp_c < MAX_PLAUSIBLE_C:
         return False
     return abs(temp_c - OPEN_PROBE_C) > OPEN_PROBE_TOLERANCE_C

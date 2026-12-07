@@ -12,6 +12,7 @@ from load_test_bench.automation.temp_cutoff import (
 
 def test_probe_connected():
     assert probe_connected(25.3)
+    assert not probe_connected(0)  # Placeholder of sources without the probe (Bluetooth)
     assert not probe_connected(47.48)  # What the DL24P reports without a probe
     assert not probe_connected(47.47) and not probe_connected(47.53)
     assert probe_connected(47.2) and probe_connected(48.0)

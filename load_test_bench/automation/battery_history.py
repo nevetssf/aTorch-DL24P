@@ -5,7 +5,9 @@ A battery is identified by the Serial Number field of Battery Info (e.g. a label
 
 State of health (SoH) = capacity measured to the cutoff / nominal capacity. It
 assumes the battery was fully charged at the start; a capacity test that did not
-reach the cutoff (stopped, time limit) gives no capacity.
+reach the cutoff (stopped, time limit) gives no capacity. With the external probe
+on the battery, capacity and resistance are converted to 25 °C (temp_compensation),
+so tests at different room temperatures are comparable.
 """
 
 import json
@@ -18,6 +20,7 @@ from typing import Dict, Iterable, List, Optional
 
 from .pulse_test import PulseEstimate, PulseResult
 from .resistance_rating import MIN_CURRENT_LEVELS, current_levels, rate_resistance, step_resistances
+from .temp_compensation import capacity_at_reference, loaded_temperature, resistance_at_reference
 
 # Below this SoH a battery is usually considered worn out (common end-of-life criterion)
 END_OF_LIFE_SOH = 80.0
@@ -53,6 +56,8 @@ class TestRecord:
     fit_points: int = 0  # Loaded readings in the fit
     current_span_a: Optional[float] = None  # Highest - lowest current of the sweep
     r_squared: Optional[float] = None
+    temp_c: Optional[float] = None  # Battery temperature (external probe) while loaded
+    compensated: bool = False  # capacity/resistance converted to 25 °C
     result: str = ""  # Short text for the table
 
     @property
@@ -150,12 +155,18 @@ def record_from_data(data: dict, path: Path) -> Optional[TestRecord]:
     readings = data.get("readings") if isinstance(data.get("readings"), list) else []
     nominal = _number(info.get("nominal_capacity_mah"))
     record = TestRecord(str(path), _date(data, path), test_type, serial, str(info.get("name") or ""), nominal)
+    record.temp_c = loaded_temperature(readings)
+    technology = str(info.get("technology") or "")
     if test_type == "battery_capacity":
         capacity = _number(summary.get("final_capacity_mah"))
         if capacity and reached_cutoff(readings, config.get("voltage_cutoff")):
-            record.capacity_mah = capacity
-            record.soh_pct = soh_percent(capacity, nominal)
-            record.result = f"{capacity:.0f} mAh" + (f" ({record.soh_pct:.0f} %)" if record.soh_pct else "")
+            compensated = capacity_at_reference(capacity, record.temp_c, technology)
+            record.compensated = compensated is not None and compensated != capacity  # Not above 25 °C
+            record.capacity_mah = compensated if compensated is not None else capacity
+            record.soh_pct = soh_percent(record.capacity_mah, nominal)
+            at_25 = f", {record.capacity_mah:.0f} mAh at 25 °C (battery {record.temp_c:.0f} °C)" if record.compensated else ""
+            record.result = (f"{capacity:.0f} mAh{at_25}"
+                             + (f", SoH {record.soh_pct:.0f} %" if record.soh_pct else ""))
         else:
             record.result = "did not reach the cutoff" if capacity else "no capacity"
     elif test_type == "battery_load":
@@ -181,9 +192,14 @@ def record_from_data(data: dict, path: Path) -> Optional[TestRecord]:
                         and reached_max and levels >= MIN_CURRENT_LEVELS
                         and config.get("load_type", "Current") == "Current")
             if reliable:
-                record.resistance_ohm = resistance
+                compensated = resistance_at_reference(resistance, record.temp_c, technology)
+                record.compensated = compensated is not None
+                record.resistance_ohm = compensated if compensated is not None else resistance
                 record.r_squared = r_squared
                 record.resistance_ci_ohm, record.fit_points, record.current_span_a = fit_uncertainty(pairs)
+                if record.compensated and record.resistance_ci_ohm is not None:
+                    # The interval scales with the conversion to 25 °C
+                    record.resistance_ci_ohm *= compensated / resistance
                 voltages = [v for _, v in pairs if v is not None]
                 rating = rate_resistance(resistance, r_squared, str(info.get("technology") or ""),
                                          _number(info.get("rated_voltage")) or 0,
@@ -193,7 +209,9 @@ def record_from_data(data: dict, path: Path) -> Optional[TestRecord]:
                                          steps=step_resistances(pairs))
                 record.rating = getattr(rating, "label", None)
                 ci = f" ± {record.resistance_ci_ohm * 1000:.0f}" if record.resistance_ci_ohm else ""
-                record.result = f"{resistance * 1000:.0f}{ci} mΩ" + (f" ({record.rating})" if record.rating else "")
+                record.result = (f"{resistance * 1000:.0f}{ci} mΩ" + (f" ({record.rating})" if record.rating else "")
+                                 + (f", {compensated * 1000:.0f} mΩ at 25 °C (battery {record.temp_c:.0f} °C)"
+                                    if record.compensated else ""))
             else:
                 record.result = "no reliable resistance"
     else:
