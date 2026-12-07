@@ -39,6 +39,8 @@ from ..automation.cutoff_check import check_cutoff
 from ..automation.temp_cutoff import DEFAULT_LIMIT_C, TempCutoff, clamp_limit, probe_connected
 from ..automation.temp_compensation import battery_temperature, loaded_temperature
 from ..automation.hppc import BASE as HPPC_BASE, PULSE as HPPC_PULSE, HppcRunner
+from ..automation.rate_capacity import RatePlan
+from ..automation.battery_history import reached_cutoff
 from ..automation.pulse_test import TEMPERATURE
 from ..automation.event_command import TEMP_CUTOFF, TEMP_LIMIT, VOLTAGE_REACHED, run_command_async
 from ..automation.resistance_rating import current_levels, step_resistances
@@ -164,6 +166,11 @@ class MainWindow(QMainWindow):
         self._monitor_load_warned = False
         self._hppc = None  # Resistance check of the running capacity test
         self._hppc_config_used = None  # Its settings, saved with the results
+        self._rate_plan = None  # Rate steps of the running (or last) capacity test
+        self._rate_resting = False  # Load off between rate steps on purpose
+        self._rate_rest_timer = None
+        self._forced_off = False  # The app switched the load off to end the test (not a cutoff)
+        self._rate_config_used = None  # Rate settings the test ran with, saved with the results
 
         # Setup
         self._setup_alerts()
@@ -1054,6 +1061,10 @@ class MainWindow(QMainWindow):
                     test_type="manual",
                 )
                 self.database.create_session(self._current_session)
+                # Manual data: an earlier capacity test's steps must not be saved with it
+                self._rate_plan = None
+                self._rate_config_used = None
+                self._hppc_config_used = None
                 self._update_test_complete_alert_state(True)
                 self._last_log_time = None
                 self._last_autosave_time = None
@@ -1195,6 +1206,70 @@ class MainWindow(QMainWindow):
         dialog.raise_()
         dialog.activateWindow()
 
+    def _rate_step_after_cutoff(self, status) -> bool:
+        """Capacity test with rate steps reached the cutoff: rest, then continue at the next current.
+
+        True if a further step follows (the test goes on), False if the test ends now.
+        """
+        plan = self._rate_plan
+        panel = self.battery_capacity_panel
+        if plan is None or not plan.has_next or panel.start_btn.text() != "Abort":
+            return False
+        # Only the DL24P's voltage cutoff ends a step: not the temperature cutoff, an emergency
+        # switch-off by the app, or a stop on the device (the battery is not at the cutoff then)
+        if getattr(self, "_temp_cutoff_tripped", False) or self._forced_off:
+            return False
+        recent = [r.to_dict() for r in list(self._accumulated_readings)[-20:]]
+        if not reached_cutoff(recent, panel.cutoff_spin.value()):
+            return False
+        if panel.timed_checkbox.isChecked():
+            # The device's own time limit (it counts its own runtime, without the rests) ended it
+            if getattr(status, "runtime_seconds", 0) >= panel.duration_spin.value() - 5:
+                return False
+        finished_a, current = plan.current_a, plan.next_current
+        plan.finish_step(status.capacity_mah)
+        self._hppc = None  # Pulses only in the first step (one current); a pulse in progress is dropped
+        panel.set_rate_results(plan.results())
+        self._rate_resting = True
+        self._load_off_count = 0
+        panel.status_label.setText(f"Rest {plan.rest_s} s, then {current:g} A")
+        self.statusbar.showMessage(f"Cutoff reached at {finished_a:g} A "
+                                   f"({status.capacity_mah:.0f} mAh): rest {plan.rest_s} s, then {current:g} A")
+        self._rate_rest_timer = QTimer(self)
+        self._rate_rest_timer.setSingleShot(True)
+        self._rate_rest_timer.timeout.connect(self._start_next_rate_step)
+        self._rate_rest_timer.start(plan.rest_s * 1000)
+        return True
+
+    def _start_next_rate_step(self) -> None:
+        import time as _time
+        self._rate_rest_timer = None
+        plan = self._rate_plan
+        if plan is None or not self._test_logging or not self._rate_resting:
+            return
+        current = plan.current_a  # The step after the finished one
+        ok = False
+        try:
+            ok = self.device.set_current(current) is not False and self.device.turn_on() is not False
+        except Exception as e:
+            print(f"Rate step: {e}")
+        self._rate_resting = False
+        self._load_off_count = 0
+        self._logging_started_at = _time.time()  # Grace period for the load to switch on
+        if not ok:
+            plan.failed = True  # The load-off detection ends the test
+            try:
+                self.device.turn_off()  # A command that reached the DL24P anyway must not keep it on
+            except Exception:
+                pass
+            self.statusbar.showMessage(f"Rate step at {current:g} A could not be started: the test ends")
+            return
+        if not plan.has_next:
+            self._update_test_complete_alert_state(True)  # The last step: its cutoff completes the test
+        self.control_panel.current_spin.setValue(current)
+        self.battery_capacity_panel.status_label.setText(f"Running at {current:g} A")
+        self.statusbar.showMessage(f"Rate step {plan.step + 1}/{len(plan.currents)}: {current:g} A")
+
     def _step_hppc(self, status) -> None:
         """Resistance check of a capacity test: switch between the test and the pulse current."""
         import time as _time
@@ -1215,6 +1290,7 @@ class MainWindow(QMainWindow):
         if self._set_current_checked(runner.base_a) or self._set_current_checked(runner.base_a):
             self.statusbar.showMessage("Resistance check stopped: the DL24P did not accept a current change")
             return
+        self._forced_off = True
         off = False
         for _ in range(2):
             try:
@@ -1392,6 +1468,14 @@ class MainWindow(QMainWindow):
         )
         self.database.create_session(self._current_session)
         self._update_test_complete_alert_state(True)
+        self._forced_off = False
+        if test_type != "battery_capacity":
+            # Another test: an earlier capacity test's steps must not be saved with its data
+            self._rate_plan = None
+            self._rate_config_used = None
+            self._hppc_config_used = None
+        elif self._rate_plan is not None and self._rate_plan.has_next:
+            self._update_test_complete_alert_state(False)  # Intermediate cutoffs do not complete the test
         self._last_log_time = None
         self._last_autosave_time = None
         self._last_db_commit_time = None
@@ -1414,6 +1498,11 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 print(f"Resistance check: could not restore the test current: {e}")
         self._hppc = None  # No pulse may follow the end of the test
+        # No further rate step either (the plan stays for saving the results)
+        if self._rate_rest_timer is not None:
+            self._rate_rest_timer.stop()
+            self._rate_rest_timer = None
+        self._rate_resting = False
         if self._current_session:
             self.database.commit()
             self._current_session.end_time = datetime.now()
@@ -1715,9 +1804,17 @@ class MainWindow(QMainWindow):
                 filename = self.battery_capacity_panel.generate_test_filename()
 
         points = self.battery_capacity_panel.hppc_points
-        summary_extra = {"hppc": [p.to_dict() for p in points]} if points else None
+        summary_extra = {"hppc": [p.to_dict() for p in points]} if points else {}
         # The settings the check actually ran with (None: it did not run), not the current widgets
         test_config["hppc"] = self._hppc_config_used
+        test_config["rate_steps"] = self._rate_config_used
+        if self._rate_plan is not None and self._accumulated_readings:
+            # The test just run (a loaded file clears the plan): its last step ends with the data
+            self.battery_capacity_panel.set_rate_results(
+                self._rate_plan.results(self._accumulated_readings[-1].capacity_mah))
+        if self.battery_capacity_panel.rate_results:
+            summary_extra["rate_steps"] = [s.to_dict() for s in self.battery_capacity_panel.rate_results]
+        summary_extra = summary_extra or None
         result = self._write_test_json(filename, test_config, battery_info,
                                        list(self._accumulated_readings), summary_extra=summary_extra)
         if result is None:
@@ -2232,6 +2329,10 @@ class MainWindow(QMainWindow):
             self.battery_capacity_panel.set_hppc_points((data.get("summary") or {}).get("hppc"))
             self.battery_capacity_panel.set_hppc_config(test_config.get("hppc"))
             self._hppc_config_used = test_config.get("hppc")  # Save writes the loaded file's settings back
+            self.battery_capacity_panel.set_rate_results((data.get("summary") or {}).get("rate_steps"))
+            self._rate_plan = None  # The panel now shows the loaded file's steps
+            self._rate_config_used = test_config.get("rate_steps")
+            self.battery_capacity_panel.set_rate_config(test_config.get("rate_steps"))
 
             # Update filename
             self.battery_capacity_panel.filename_edit.setText(Path(file_path).name)
@@ -2728,6 +2829,12 @@ class MainWindow(QMainWindow):
             self._hppc = HppcRunner(nominal, hppc["step_pct"], value, hppc["pulse_a"], hppc["pulse_s"],
                                     voltage_cutoff)
         self._hppc_config_used = hppc if self._hppc is not None else None  # Saved with the results
+        # Rate steps: continue at lower currents after each cutoff
+        self._rate_plan = None
+        rates = self.battery_capacity_panel.rate_config() if discharge_type == 0 and not self._is_ble() else None
+        if rates is not None:
+            self._rate_plan = RatePlan(value, rates["currents"], rates["rest_s"])
+        self._rate_config_used = rates
 
         # Set voltage cutoff in control panel and device
         self.control_panel.cutoff_spin.setValue(voltage_cutoff)
@@ -4490,10 +4597,16 @@ class MainWindow(QMainWindow):
                 self.battery_capacity_panel.add_battery_temperature(getattr(status, "ext_temp_c", None))
             if self._hppc is not None and status.load_on and getattr(status, "measurement_valid", True):
                 self._step_hppc(status)
-            # Readings during a resistance-check pulse do not count in the median voltage
+            # Readings during a resistance-check pulse or a rest between rate steps do not count
+            # in the median voltage
             in_pulse = self._hppc is not None and self._hppc.in_pulse
             self.battery_capacity_panel.update_test_progress(elapsed, status.capacity_mah,
-                                                      0.0 if in_pulse else status.voltage_v, status.energy_wh)
+                                                      0.0 if in_pulse or self._rate_resting else status.voltage_v,
+                                                      status.energy_wh)
+            if self._rate_resting and self._rate_rest_timer is not None and self._rate_plan is not None:
+                remaining = max(0, self._rate_rest_timer.remainingTime() // 1000)
+                self.battery_capacity_panel.status_label.setText(
+                    f"Rest {remaining} s, then {self._rate_plan.current_a:g} A")
             self.power_bank_panel.update_test_progress(elapsed, status.capacity_mah,
                                                       status.voltage_v, status.energy_wh, status.current_a)
 
@@ -4513,7 +4626,7 @@ class MainWindow(QMainWindow):
         # count: a status without a COUNTERS reply carries a placeholder load_on=False.
         # Monitor runs with the load off on purpose
         if (self._test_logging and self._current_session and getattr(status, "measurement_valid", True)
-                and not self._monitor_running):
+                and not self._monitor_running and not self._rate_resting):
             import time as _time
             if status.load_on:
                 self._load_off_count = 0  # Reset counter when load is on
@@ -4528,7 +4641,8 @@ class MainWindow(QMainWindow):
                 if grace_elapsed:
                     self._load_off_count += 1
 
-                if self._load_off_count >= self._load_off_abort_threshold:
+                if (self._load_off_count >= self._load_off_abort_threshold
+                        and not self._rate_step_after_cutoff(status)):
                     # Load has been off for multiple consecutive polls — abort test
                     num_readings = len(self._accumulated_readings)
                     self._load_off_count = 0

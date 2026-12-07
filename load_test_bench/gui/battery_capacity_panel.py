@@ -44,6 +44,9 @@ from .cutoff_warning import (
 )
 from ..automation.c_rate_check import MAX_C_RATE_DISCHARGE, MAX_C_RATE_SHORT_TEST
 from ..automation.hppc import DEFAULT_PULSE_S, DEFAULT_STEP_PCT, MAX_PULSE_S, MIN_PULSE_S, HppcPoint
+from ..automation.rate_capacity import (
+    DEFAULT_REST_S, MAX_REST_S, MIN_REST_S, RateStep, check_descending, parse_currents,
+)
 from .ble_mode import SETPOINT_NOTICE, ble_notice
 
 
@@ -286,6 +289,32 @@ class BatteryCapacityPanel(QWidget):
         self.hppc_points = []  # HppcPoint of the running or last loaded test
         params_panel_layout.addWidget(self.hppc_group)
 
+        # Capacity at several currents: continue at lower currents after each cutoff
+        self.rate_group = QGroupBox("Rate Steps")
+        self.rate_group.setCheckable(True)
+        self.rate_group.setChecked(False)
+        self.rate_group.setToolTip(
+            "Capacity at several currents in one test: after the cutoff at the test current the\n"
+            "battery rests, then the test continues at each lower current to the cutoff again.\n"
+            "The capacity at the end of each step is what the battery delivers at that current.\n"
+            "CC tests only (not over Bluetooth).")
+        rate_inner = QHBoxLayout(self.rate_group)
+        rate_inner.setContentsMargins(6, 6, 6, 6)
+        rate_inner.addWidget(QLabel("Then"))
+        self.rate_currents_edit = QLineEdit("0.2")
+        self.rate_currents_edit.setPlaceholderText("0.5, 0.2")
+        self.rate_currents_edit.setToolTip("Lower currents in A, comma separated (e.g. 0.5, 0.2)")
+        rate_inner.addWidget(self.rate_currents_edit, 1)
+        rate_inner.addWidget(QLabel("A, rest"))
+        self.rate_rest_spin = QSpinBox()
+        self.rate_rest_spin.setRange(MIN_REST_S, MAX_REST_S)
+        self.rate_rest_spin.setValue(DEFAULT_REST_S)
+        self.rate_rest_spin.setSuffix("s")
+        self.rate_rest_spin.setToolTip("Rest with the load off before each further step")
+        rate_inner.addWidget(self.rate_rest_spin)
+        self.rate_results = []  # RateStep of the running or last loaded test (button: under the summary)
+        params_panel_layout.addWidget(self.rate_group)
+
         # Add parameters panel to config layout
         config_layout.addWidget(params_panel)
 
@@ -402,6 +431,11 @@ class BatteryCapacityPanel(QWidget):
         self.hppc_show_btn.setEnabled(False)
         self.hppc_show_btn.clicked.connect(self._show_hppc)
         self.results_row.addWidget(self.hppc_show_btn)
+        self.rate_show_btn = QPushButton("Rates")
+        self.rate_show_btn.setToolTip("Capacity at each current of the last test")
+        self.rate_show_btn.setEnabled(False)
+        self.rate_show_btn.clicked.connect(self._show_rates)
+        self.results_row.addWidget(self.rate_show_btn)
         summary_layout.addLayout(self.results_row)
         control_layout.addWidget(summary_group)
 
@@ -671,6 +705,17 @@ class BatteryCapacityPanel(QWidget):
                                             MAX_C_RATE_DISCHARGE, self.live_voltage_provider)
                 if not ok:
                     return
+            if self.rate_group.isChecked() and self.type_combo.currentIndex() == 0 \
+                    and not getattr(self, "_ble_mode", False):
+                try:
+                    currents = parse_currents(self.rate_currents_edit.text())
+                except ValueError as e:
+                    QMessageBox.warning(self, "Rate Steps", str(e))
+                    return
+                problem = check_descending(self.value_spin.value(), currents)
+                if problem:
+                    QMessageBox.warning(self, "Rate Steps", problem)
+                    return
             if not confirm_cutoff(self, self.cutoff_spin, battery_info, self.live_voltage_provider):
                 return
             if not confirm_balanced(self, battery_info, self.live_voltage_provider):
@@ -711,6 +756,7 @@ class BatteryCapacityPanel(QWidget):
         self.params_form.labelForField(self.cutoff_spin).setText("SW Cutoff" if enabled else "Cutoff")
         self.time_limit_group.setTitle("SW Time Limit" if enabled else "Time Limit")
         self.hppc_group.setVisible(not enabled)  # Needs current control
+        self.rate_group.setVisible(not enabled)
         self.apply_btn.setToolTip(
             "Apply cutoff and time limit (enforced by the app over Bluetooth)" if enabled
             else "Apply test settings to device without starting test")
@@ -792,6 +838,7 @@ class BatteryCapacityPanel(QWidget):
         self._battery_temps = []
         self._battery_temp_c = None
         self.set_hppc_points([])
+        self.set_rate_results([])
         self.summary_compensated_item.setText("--")
         self.summary_runtime_item.setText("--")
         self.summary_voltage_item.setText("--")
@@ -853,7 +900,8 @@ class BatteryCapacityPanel(QWidget):
             self.hours_spin.setEnabled(False)
             self.minutes_spin.setEnabled(False)
         self.start_delay_spin.setEnabled(enabled)
-        for w in (self.hppc_group, self.hppc_step_spin, self.hppc_pulse_spin, self.hppc_seconds_spin):
+        for w in (self.hppc_group, self.hppc_step_spin, self.hppc_pulse_spin, self.hppc_seconds_spin,
+                  self.rate_group, self.rate_currents_edit, self.rate_rest_spin):
             w.setEnabled(enabled)
         self.battery_info_widget.set_inputs_enabled(enabled)
         self.autosave_checkbox.setEnabled(enabled)
@@ -1409,7 +1457,48 @@ class BatteryCapacityPanel(QWidget):
             "duration_seconds": self.duration_spin.value() if self.timed_checkbox.isChecked() else 0,
             "start_delay": self.start_delay_spin.value(),
             "hppc": self.hppc_config(),
+            "rate_steps": self.rate_config(),
         }
+
+    def rate_config(self) -> Optional[dict]:
+        """Further currents and rest, None if off, invalid or not possible (CR test, Bluetooth)."""
+        if (not self.rate_group.isChecked() or self.type_combo.currentIndex() != 0
+                or getattr(self, "_ble_mode", False)):
+            return None
+        try:
+            currents = parse_currents(self.rate_currents_edit.text())
+        except ValueError:
+            return None
+        if check_descending(self.value_spin.value(), currents):
+            return None
+        return {"currents": currents, "rest_s": self.rate_rest_spin.value()}
+
+    def set_rate_config(self, config) -> None:
+        """Settings of a loaded test's rate steps (None = no rate steps)."""
+        if not isinstance(config, dict) or not isinstance(config.get("currents"), list):
+            self.rate_group.setChecked(False)
+            return
+        self.rate_group.setChecked(True)
+        self.rate_currents_edit.setText(", ".join(f"{c:g}" for c in config["currents"]
+                                                  if isinstance(c, (int, float))))
+        try:
+            self.rate_rest_spin.setValue(int(config.get("rest_s", DEFAULT_REST_S)))
+        except (TypeError, ValueError):
+            pass
+
+    def set_rate_results(self, steps) -> None:
+        """Steps of the running or a loaded test (RateStep or dicts); empty clears."""
+        steps = [s if isinstance(s, RateStep) else RateStep.from_dict(s) for s in steps or []]
+        self.rate_results = [s for s in steps if s is not None]
+        self.rate_show_btn.setEnabled(bool(self.rate_results))
+        self.rate_show_btn.setToolTip(
+            "\n".join(f"{s.current_a:g} A: {s.cumulative_mah:.0f} mAh"
+                      + (f" ({s.percent_of_total:.0f} %)" if s.percent_of_total is not None else "")
+                      for s in self.rate_results) or "Capacity at each current of the last test")
+
+    def _show_rates(self) -> None:
+        from .rate_dialog import RateDialog
+        RateDialog(self.rate_results, self).exec()
 
     def hppc_config(self) -> Optional[dict]:
         """Resistance check settings, None if off (or not possible: CR test, Bluetooth)."""
@@ -1520,6 +1609,9 @@ class BatteryCapacityPanel(QWidget):
         self.hppc_step_spin.valueChanged.connect(self._on_settings_changed)
         self.hppc_pulse_spin.valueChanged.connect(self._on_settings_changed)
         self.hppc_seconds_spin.valueChanged.connect(self._on_settings_changed)
+        self.rate_group.toggled.connect(self._on_settings_changed)
+        self.rate_currents_edit.textChanged.connect(self._on_settings_changed)
+        self.rate_rest_spin.valueChanged.connect(self._on_settings_changed)
 
         # Battery Info fields (handled by widget's settings_changed signal)
         self.battery_info_widget.settings_changed.connect(self._on_settings_changed)
@@ -1553,6 +1645,9 @@ class BatteryCapacityPanel(QWidget):
                 "hppc_step_pct": self.hppc_step_spin.value(),
                 "hppc_pulse_a": self.hppc_pulse_spin.value(),
                 "hppc_pulse_s": self.hppc_seconds_spin.value(),
+                "rate_enabled": self.rate_group.isChecked(),
+                "rate_currents": self.rate_currents_edit.text(),
+                "rate_rest_s": self.rate_rest_spin.value(),
             },
             "battery_info": battery_info,
             "autosave": self.autosave_checkbox.isChecked(),
@@ -1598,6 +1693,9 @@ class BatteryCapacityPanel(QWidget):
             self.hppc_step_spin.setValue(int(test_config.get("hppc_step_pct", DEFAULT_STEP_PCT)))
             self.hppc_pulse_spin.setValue(float(test_config.get("hppc_pulse_a", 1.0)))
             self.hppc_seconds_spin.setValue(int(test_config.get("hppc_pulse_s", DEFAULT_PULSE_S)))
+            self.rate_group.setChecked(bool(test_config.get("rate_enabled", False)))
+            self.rate_currents_edit.setText(str(test_config.get("rate_currents", "0.2")))
+            self.rate_rest_spin.setValue(int(test_config.get("rate_rest_s", DEFAULT_REST_S)))
             if "preset" in test_config and test_config["preset"]:
                 index = self.test_presets_combo.findText(test_config["preset"])
                 if index >= 0:
