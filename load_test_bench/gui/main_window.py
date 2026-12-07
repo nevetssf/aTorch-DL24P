@@ -68,6 +68,7 @@ from .power_bank_panel import PowerBankPanel
 from .charger_panel import ChargerPanel
 from .battery_charger_panel import BatteryChargerPanel
 from .monitor_panel import MonitorPanel
+from .battery_history_dialog import BatteryHistoryDialog
 
 
 class MainWindow(QMainWindow):
@@ -525,6 +526,7 @@ class MainWindow(QMainWindow):
 
         self.history_panel = HistoryPanel(self.database)
         self.history_panel.json_file_selected.connect(self._on_history_json_selected)
+        self.history_panel.battery_history_requested.connect(self._show_battery_history)
         history_idx = self.bottom_tabs.addTab(self.history_panel, "History")
         self.bottom_tabs.setTabToolTip(history_idx, "Browse and load saved test results")
 
@@ -685,6 +687,11 @@ class MainWindow(QMainWindow):
         test_viewer_action = QAction("Test &Viewer", self)
         test_viewer_action.triggered.connect(self._launch_test_viewer)
         tools_menu.addAction(test_viewer_action)
+
+        battery_history_action = QAction("Battery &History...", self)
+        battery_history_action.setToolTip("All saved tests of one battery (by Serial Number): capacity and resistance over time")
+        battery_history_action.triggered.connect(lambda: self._show_battery_history())
+        tools_menu.addAction(battery_history_action)
 
         # View menu
         view_menu = menubar.addMenu("&View")
@@ -1170,6 +1177,37 @@ class MainWindow(QMainWindow):
         if "Y1" in self.plot_panel._axis_dropdowns:
             self.plot_panel._axis_dropdowns["Y1"].setCurrentText("Temp External")
             self.plot_panel._axis_checkboxes["Y1"].setChecked(True)
+
+    def _show_battery_history(self, serial: Optional[str] = None) -> None:
+        """Battery History window (non-modal, one at a time), showing the given battery."""
+        dialog = getattr(self, "_battery_history_dialog", None)
+        if dialog is None:
+            dialog = BatteryHistoryDialog(get_data_dir() / "test_data", serial, self)
+            dialog.test_selected.connect(self._on_battery_history_test_selected)
+            self._battery_history_dialog = dialog
+        else:
+            dialog.refresh(serial or dialog.current_serial())
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _test_active(self) -> bool:
+        """A test (or its start countdown) is running: loading a saved file would replace its data."""
+        if self._test_logging or self._monitor_running:
+            return True
+        for name in ("_start_delay_timer", "_pb_start_delay_timer", "_bl_start_delay_timer",
+                     "_cl_start_delay_timer", "_bc_start_delay_timer"):
+            if getattr(self, name, None) is not None:
+                return True
+        return any(getattr(self.bottom_tabs.widget(i), "_test_running", False)
+                   for i in range(self.bottom_tabs.count()))
+
+    def _on_battery_history_test_selected(self, file_path: str, test_panel_type: str) -> None:
+        if self._test_active():
+            # The History tab is disabled during a test for the same reason
+            self.statusbar.showMessage("A test is running: saved tests can be loaded after it ends")
+            return
+        self._on_history_json_selected(file_path, test_panel_type)
 
     @Slot()
     def _on_monitor_start(self) -> None:
