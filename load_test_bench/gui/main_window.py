@@ -74,6 +74,7 @@ from .charger_panel import ChargerPanel
 from .battery_charger_panel import BatteryChargerPanel
 from .monitor_panel import MonitorPanel
 from .battery_history_dialog import BatteryHistoryDialog
+from .cell_matching_dialog import CellMatchingDialog
 
 
 class MainWindow(QMainWindow):
@@ -707,6 +708,11 @@ class MainWindow(QMainWindow):
         battery_history_action.setToolTip("All saved tests of one battery (by Serial Number): capacity and resistance over time")
         battery_history_action.triggered.connect(lambda: self._show_battery_history())
         tools_menu.addAction(battery_history_action)
+
+        cell_matching_action = QAction("&Cell Matching...", self)
+        cell_matching_action.setToolTip("Grade tested cells and group them into packs with the least spread")
+        cell_matching_action.triggered.connect(self._show_cell_matching)
+        tools_menu.addAction(cell_matching_action)
 
         # View menu
         view_menu = menubar.addMenu("&View")
@@ -1347,6 +1353,18 @@ class MainWindow(QMainWindow):
         except Exception as e:
             print(f"Resistance check: set_current({current}) failed: {e}")
             return False
+
+    def _show_cell_matching(self) -> None:
+        """Cell Matching window (non-modal, one at a time)."""
+        dialog = getattr(self, "_cell_matching_dialog", None)
+        if dialog is None:
+            dialog = CellMatchingDialog(get_data_dir() / "test_data", self)
+            self._cell_matching_dialog = dialog
+        else:
+            dialog.refresh()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _test_active(self) -> bool:
         """A test (or its start countdown) is running: loading a saved file would replace its data."""
