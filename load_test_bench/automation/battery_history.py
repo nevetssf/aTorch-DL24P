@@ -157,7 +157,11 @@ def record_from_data(data: dict, path: Path) -> Optional[TestRecord]:
     record = TestRecord(str(path), _date(data, path), test_type, serial, str(info.get("name") or ""), nominal)
     record.temp_c = loaded_temperature(readings)
     technology = str(info.get("technology") or "")
-    if test_type == "battery_capacity":
+    if test_type == "battery_capacity" and config.get("profile"):
+        # Runtime with a device's consumption: it ends at the profile's peaks, not a state of health
+        capacity = _number(summary.get("final_capacity_mah"))
+        record.result = (f"load profile: {capacity:.0f} mAh" if capacity else "load profile")
+    elif test_type == "battery_capacity":
         capacity = _number(summary.get("final_capacity_mah"))
         if capacity and reached_cutoff(readings, config.get("voltage_cutoff")):
             compensated = capacity_at_reference(capacity, record.temp_c, technology)

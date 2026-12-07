@@ -41,6 +41,7 @@ from ..automation.temp_compensation import battery_temperature, loaded_temperatu
 from ..automation.hppc import BASE as HPPC_BASE, PULSE as HPPC_PULSE, HppcRunner
 from ..automation.rate_capacity import RatePlan
 from ..automation.battery_history import reached_cutoff
+from ..automation.load_profile import ProfileRunner
 from ..automation.pulse_test import TEMPERATURE
 from ..automation.event_command import TEMP_CUTOFF, TEMP_LIMIT, VOLTAGE_REACHED, run_command_async
 from ..automation.resistance_rating import current_levels, step_resistances
@@ -171,6 +172,9 @@ class MainWindow(QMainWindow):
         self._rate_rest_timer = None
         self._forced_off = False  # The app switched the load off to end the test (not a cutoff)
         self._rate_config_used = None  # Rate settings the test ran with, saved with the results
+        self._profile = None  # Load profile of the running capacity test
+        self._profile_loops = None  # Its completed repetitions (kept for saving after the end)
+        self._profile_config_used = None
 
         # Setup
         self._setup_alerts()
@@ -1065,6 +1069,8 @@ class MainWindow(QMainWindow):
                 self._rate_plan = None
                 self._rate_config_used = None
                 self._hppc_config_used = None
+                self._profile_config_used = None
+                self._profile_loops = None
                 self._update_test_complete_alert_state(True)
                 self._last_log_time = None
                 self._last_autosave_time = None
@@ -1309,6 +1315,32 @@ class MainWindow(QMainWindow):
         self.statusbar.showMessage(message)
         QTimer.singleShot(0, lambda: QMessageBox.warning(self, "Resistance Check", message))
 
+    def _step_profile(self) -> None:
+        """Load profile: set the current of the segment due now."""
+        import time as _time
+        runner = self._profile
+        current = runner.update(_time.monotonic())
+        self._profile_loops = runner.loops
+        if current is None:
+            return
+        if self._set_current_checked(current) or self._set_current_checked(current):
+            self.control_panel.current_spin.setValue(current)
+            return
+        # The profile cannot be followed: the result would not mean anything, end the test
+        self._profile = None
+        self._forced_off = True
+        off = False
+        try:
+            off = self.device.turn_off() is not False
+        except Exception as e:
+            print(f"Load profile: turn_off failed: {e}")
+        message = ("Load profile: the DL24P did not accept a current change, so the load was switched off "
+                   "(the test ends)." if off else
+                   "Load profile: the DL24P did not accept a current change and the load could NOT be "
+                   "switched off. Switch it off on the DL24P now.")
+        self.statusbar.showMessage(message)
+        QTimer.singleShot(0, lambda: QMessageBox.warning(self, "Load Profile", message))
+
     def _set_current_checked(self, current: float) -> bool:
         try:
             return self.device.set_current(current) is not False
@@ -1474,6 +1506,8 @@ class MainWindow(QMainWindow):
             self._rate_plan = None
             self._rate_config_used = None
             self._hppc_config_used = None
+            self._profile_config_used = None
+            self._profile_loops = None
         elif self._rate_plan is not None and self._rate_plan.has_next:
             self._update_test_complete_alert_state(False)  # Intermediate cutoffs do not complete the test
         self._last_log_time = None
@@ -1498,6 +1532,7 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 print(f"Resistance check: could not restore the test current: {e}")
         self._hppc = None  # No pulse may follow the end of the test
+        self._profile = None  # Nor a profile segment
         # No further rate step either (the plan stays for saving the results)
         if self._rate_rest_timer is not None:
             self._rate_rest_timer.stop()
@@ -1808,6 +1843,9 @@ class MainWindow(QMainWindow):
         # The settings the check actually ran with (None: it did not run), not the current widgets
         test_config["hppc"] = self._hppc_config_used
         test_config["rate_steps"] = self._rate_config_used
+        test_config["profile"] = self._profile_config_used
+        if self._profile_config_used and self._profile_loops is not None:
+            summary_extra["profile_loops"] = self._profile_loops
         if self._rate_plan is not None and self._accumulated_readings:
             # The test just run (a loaded file clears the plan): its last step ends with the data
             self.battery_capacity_panel.set_rate_results(
@@ -2333,6 +2371,11 @@ class MainWindow(QMainWindow):
             self._rate_plan = None  # The panel now shows the loaded file's steps
             self._rate_config_used = test_config.get("rate_steps")
             self.battery_capacity_panel.set_rate_config(test_config.get("rate_steps"))
+            profile = test_config.get("profile") if isinstance(test_config.get("profile"), dict) else None
+            if profile:  # Keep the user's profile when the loaded test has none
+                self.battery_capacity_panel.set_profile(profile.get("segments"), profile.get("file", ""))
+            self._profile_config_used = profile
+            self._profile_loops = (data.get("summary") or {}).get("profile_loops")
 
             # Update filename
             self.battery_capacity_panel.filename_edit.setText(Path(file_path).name)
@@ -2835,6 +2878,11 @@ class MainWindow(QMainWindow):
         if rates is not None:
             self._rate_plan = RatePlan(value, rates["currents"], rates["rest_s"])
         self._rate_config_used = rates
+        # Load profile: the current follows the profile's segments (started at the first segment)
+        profile = self.battery_capacity_panel.profile_config() if discharge_type == 0 and not self._is_ble() else None
+        self._profile = ProfileRunner(profile["segments"]) if profile else None
+        self._profile_loops = 0 if profile else None
+        self._profile_config_used = profile  # Saved with the results (not the widgets at save time)
 
         # Set voltage cutoff in control panel and device
         self.control_panel.cutoff_spin.setValue(voltage_cutoff)
@@ -4597,6 +4645,10 @@ class MainWindow(QMainWindow):
                 self.battery_capacity_panel.add_battery_temperature(getattr(status, "ext_temp_c", None))
             if self._hppc is not None and status.load_on and getattr(status, "measurement_valid", True):
                 self._step_hppc(status)
+            # The profile time starts when current flows; then every reading counts (0 A segments too)
+            if (self._profile is not None and status.load_on and getattr(status, "measurement_valid", True)
+                    and (self._profile.started or (status.current_a or 0) > 0.01)):
+                self._step_profile()
             # Readings during a resistance-check pulse or a rest between rate steps do not count
             # in the median voltage
             in_pulse = self._hppc is not None and self._hppc.in_pulse

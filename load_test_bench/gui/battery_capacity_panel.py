@@ -44,6 +44,7 @@ from .cutoff_warning import (
 )
 from ..automation.c_rate_check import MAX_C_RATE_DISCHARGE, MAX_C_RATE_SHORT_TEST
 from ..automation.hppc import DEFAULT_PULSE_S, DEFAULT_STEP_PCT, MAX_PULSE_S, MIN_PULSE_S, HppcPoint
+from ..automation.load_profile import describe as describe_profile, parse_profile, validate as validate_profile
 from ..automation.rate_capacity import (
     DEFAULT_REST_S, MAX_REST_S, MIN_REST_S, RateStep, check_descending, parse_currents,
 )
@@ -151,8 +152,10 @@ class BatteryCapacityPanel(QWidget):
         self._type_label = QLabel("Discharge Type")
         type_layout.addWidget(self._type_label)
         self.type_combo = QComboBox()
-        self.type_combo.addItems(["Current", "Resistance"])
-        self.type_combo.setToolTip("Current = Constant Current (CC)\nResistance = Constant Resistance (CR)")
+        self.type_combo.addItems(["Current", "Resistance", "Profile"])
+        self.type_combo.setToolTip("Current = Constant Current (CC)\nResistance = Constant Resistance (CR)\n"
+                                   "Profile = a device's current consumption from a CSV file, repeated until "
+                                   "the cutoff")
         self.type_combo.currentIndexChanged.connect(self._on_type_changed)
         self.type_combo.currentIndexChanged.connect(self._on_filename_field_changed)
         type_layout.addWidget(self.type_combo)
@@ -189,6 +192,23 @@ class BatteryCapacityPanel(QWidget):
         self.c5_btn.clicked.connect(lambda: self._apply_c_rate(5))
         current_row.addWidget(self.c5_btn)
         self.params_form.addRow(self.value_label, current_row)
+
+        # Load profile (discharge type Profile): segments "duration_s, current_a" from a CSV file
+        self.profile_segments = []
+        self.profile_row = QWidget()
+        profile_layout = QHBoxLayout(self.profile_row)
+        profile_layout.setContentsMargins(0, 0, 0, 0)
+        self.profile_edit = QLineEdit()
+        self.profile_edit.setReadOnly(True)
+        self.profile_edit.setPlaceholderText("CSV: duration_s, current_a per line")
+        profile_layout.addWidget(self.profile_edit, 1)
+        self.profile_browse_btn = QPushButton("...")
+        self.profile_browse_btn.setFixedWidth(30)
+        self.profile_browse_btn.setToolTip("Choose a load profile (CSV: duration_s, current_a per line)")
+        self.profile_browse_btn.clicked.connect(self._browse_profile)
+        profile_layout.addWidget(self.profile_browse_btn)
+        self.params_form.addRow("Profile", self.profile_row)
+        self.params_form.setRowVisible(self.profile_row, False)
 
         # Voltage cutoff
         self.cutoff_spin = QDoubleSpinBox()
@@ -554,10 +574,12 @@ class BatteryCapacityPanel(QWidget):
                 self.type_combo.setCurrentIndex(test_config["discharge_type_index"])
             elif "discharge_type" in test_config:
                 # Handle string type names
-                type_map = {"CC": 0, "CR": 1, "Current": 0, "Resistance": 1}  # combo indices
+                type_map = {"CC": 0, "CR": 1, "Current": 0, "Resistance": 1, "Profile": 2}  # combo indices
                 self.type_combo.setCurrentIndex(type_map.get(test_config["discharge_type"], 0))
-            if "value" in test_config:
+            if "value" in test_config and test_config.get("discharge_type") != "Profile":
                 self.value_spin.setValue(test_config["value"])
+            if isinstance(test_config.get("profile"), dict):
+                self.set_profile(test_config["profile"].get("segments"), test_config["profile"].get("file", ""))
             if "voltage_cutoff" in test_config:
                 self.cutoff_spin.setValue(test_config["voltage_cutoff"])
             # Time limit checkbox is user-only — don't set from loaded data
@@ -660,7 +682,10 @@ class BatteryCapacityPanel(QWidget):
             self.value_spin.setDecimals(3)
             self.value_spin.setSingleStep(0.1)
             self.value_spin.setValue(0.5)
-        elif index == 1:  # CR - Constant Resistance
+        is_profile = index == 2
+        self.params_form.setRowVisible(self.value_label, not is_profile and not getattr(self, "_ble_mode", False))
+        self.params_form.setRowVisible(self.profile_row, is_profile and not getattr(self, "_ble_mode", False))
+        if index == 1:  # CR - Constant Resistance
             self.value_label.setText("Resistance")
             self.value_spin.setSuffix(" \u03a9")
             self.value_spin.setToolTip("Load resistance in Ohms")
@@ -682,6 +707,11 @@ class BatteryCapacityPanel(QWidget):
             battery_info = self.battery_info_widget.get_battery_info()
             # Over Bluetooth the setpoint cannot be set or checked: the user confirms it
             if getattr(self, "_ble_mode", False):
+                if self.type_combo.currentIndex() == 2:
+                    QMessageBox.warning(self, "Load Profile",
+                                        "A load profile needs current control, which Bluetooth does not offer. "
+                                        "Use USB.")
+                    return
                 if not confirm_ble_current(self, battery_info, MAX_C_RATE_DISCHARGE):
                     return
             else:
@@ -700,6 +730,12 @@ class BatteryCapacityPanel(QWidget):
                             return
                         ok = confirm_c_rate(self, hppc["pulse_a"], battery_info, MAX_C_RATE_SHORT_TEST,
                                             note="\n\n(Pulse current of the resistance check.)")
+                elif self.type_combo.currentIndex() == 2:  # Profile
+                    if not self.profile_segments:
+                        QMessageBox.warning(self, "Load Profile", "Choose a load profile file first.")
+                        return
+                    ok = confirm_c_rate(self, max(c for _, c in self.profile_segments), battery_info,
+                                        MAX_C_RATE_DISCHARGE, note="\n\n(Highest current of the load profile.)")
                 else:  # CR
                     ok = confirm_cr_current(self, self.value_spin.value(), battery_info,
                                             MAX_C_RATE_DISCHARGE, self.live_voltage_provider)
@@ -723,9 +759,9 @@ class BatteryCapacityPanel(QWidget):
 
             # Get test parameters (connection check will happen in main_window)
             # Map combo index to discharge type: 0=CC, 2=CR
-            type_map = [0, 2]  # combo index 0→CC(0), combo index 1→CR(2)
+            type_map = [0, 2, 0]  # combo index 0→CC(0), 1→CR(2), 2→Profile (CC, current changed by MainWindow)
             discharge_type = type_map[self.type_combo.currentIndex()]
-            value = self.value_spin.value()
+            value = self.profile_segments[0][1] if self.type_combo.currentIndex() == 2 else self.value_spin.value()
             cutoff = self.cutoff_spin.value()
             duration = self.duration_spin.value() if self.timed_checkbox.isChecked() else 0
 
@@ -751,7 +787,9 @@ class BatteryCapacityPanel(QWidget):
             w.setVisible(not enabled)
         self._type_label.setVisible(not enabled)
         self.type_combo.setVisible(not enabled)
-        self.params_form.setRowVisible(self.value_label, not enabled)
+        is_profile = self.type_combo.currentIndex() == 2
+        self.params_form.setRowVisible(self.value_label, not enabled and not is_profile)
+        self.params_form.setRowVisible(self.profile_row, not enabled and is_profile)
         self._update_c_rate_buttons()
         self.params_form.labelForField(self.cutoff_spin).setText("SW Cutoff" if enabled else "Cutoff")
         self.time_limit_group.setTitle("SW Time Limit" if enabled else "Time Limit")
@@ -765,9 +803,10 @@ class BatteryCapacityPanel(QWidget):
     def _on_apply_clicked(self) -> None:
         """Handle Apply button click - sends settings to device."""
         # Map combo index to discharge type: 0=CC, 2=CR
-        type_map = [0, 2]  # combo index 0→CC(0), combo index 1→CR(2)
+        type_map = [0, 2, 0]  # combo index 0→CC(0), 1→CR(2), 2→Profile (CC)
         discharge_type = type_map[self.type_combo.currentIndex()]
-        value = self.value_spin.value()
+        value = (self.profile_segments[0][1] if self.type_combo.currentIndex() == 2 and self.profile_segments
+                 else self.value_spin.value())
         cutoff = self.cutoff_spin.value()
         duration = self.duration_spin.value() if self.timed_checkbox.isChecked() else 0
 
@@ -900,6 +939,7 @@ class BatteryCapacityPanel(QWidget):
             self.hours_spin.setEnabled(False)
             self.minutes_spin.setEnabled(False)
         self.start_delay_spin.setEnabled(enabled)
+        self.profile_browse_btn.setEnabled(enabled)
         for w in (self.hppc_group, self.hppc_step_spin, self.hppc_pulse_spin, self.hppc_seconds_spin,
                   self.rate_group, self.rate_currents_edit, self.rate_rest_spin):
             w.setEnabled(enabled)
@@ -1363,10 +1403,10 @@ class BatteryCapacityPanel(QWidget):
         if selected and "───" not in selected:
             default_name = selected
         else:
-            type_names = ["Current", "Resistance"]
-            type_units = ["A", "ohm"]
+            type_names = ["Current", "Resistance", "Profile"]
+            type_units = ["A", "ohm", "A"]
             discharge_type = self.type_combo.currentIndex()
-            value = self.value_spin.value()
+            value = self.setpoint_value()
             cutoff = self.cutoff_spin.value()
             default_name = f"{type_names[discharge_type]} {value}{type_units[discharge_type]} {cutoff}V"
 
@@ -1443,14 +1483,14 @@ class BatteryCapacityPanel(QWidget):
         Returns:
             Dictionary with discharge_type, value, voltage_cutoff, timed, duration
         """
-        type_names = ["Current", "Resistance"]
-        type_units = ["A", "ohm"]
+        type_names = ["Current", "Resistance", "Profile"]
+        type_units = ["A", "ohm", "A"]
         discharge_type = self.type_combo.currentIndex()
 
         return {
             "discharge_type": type_names[discharge_type],
             "discharge_type_index": discharge_type,
-            "value": self.value_spin.value(),
+            "value": self.setpoint_value(),
             "value_unit": type_units[discharge_type],
             "voltage_cutoff": self.cutoff_spin.value(),
             "timed": self.timed_checkbox.isChecked(),
@@ -1458,7 +1498,48 @@ class BatteryCapacityPanel(QWidget):
             "start_delay": self.start_delay_spin.value(),
             "hppc": self.hppc_config(),
             "rate_steps": self.rate_config(),
+            "profile": self.profile_config(),
         }
+
+    def setpoint_value(self) -> float:
+        """The test's setpoint; for a profile its highest current (the spin box is hidden then)."""
+        if self.type_combo.currentIndex() == 2:
+            return max((c for _, c in self.profile_segments), default=0.0)
+        return self.value_spin.value()
+
+    def profile_config(self) -> Optional[dict]:
+        """The load profile of a Profile test (file name and segments), None otherwise."""
+        if self.type_combo.currentIndex() != 2 or not self.profile_segments:
+            return None
+        return {"file": Path(self.profile_edit.text()).name,
+                "segments": [[d, c] for d, c in self.profile_segments]}
+
+    def set_profile(self, segments, path: str = "") -> None:
+        """Profile segments (from a file, the session or a loaded test); empty clears."""
+        try:
+            self.profile_segments = validate_profile(segments) if segments else []
+        except ValueError:
+            self.profile_segments = []  # A corrupt session or file must not break anything
+        self.profile_edit.setText(path if self.profile_segments else "")
+        self.profile_edit.setToolTip(describe_profile(self.profile_segments) if self.profile_segments
+                                     else "CSV: duration_s, current_a per line")
+
+    def _browse_profile(self) -> None:
+        current = Path(self.profile_edit.text()) if self.profile_edit.text() else None
+        examples = Path(__file__).parent.parent.parent / "resources" / "load_profiles"
+        # A loaded test keeps only the file name: start in the examples then
+        start = current.parent if current and current.is_absolute() and current.parent.exists() else examples
+        path, _ = QFileDialog.getOpenFileName(self, "Load Profile", str(start),
+                                              "Load profile (*.csv *.txt);;All files (*)")
+        if not path:
+            return
+        try:
+            segments = parse_profile(Path(path).read_text())
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Load Profile", f"Cannot use this profile:\n{e}")
+            return
+        self.set_profile(segments, path)
+        self._on_settings_changed()
 
     def rate_config(self) -> Optional[dict]:
         """Further currents and rest, None if off, invalid or not possible (CR test, Bluetooth)."""
@@ -1562,10 +1643,10 @@ class BatteryCapacityPanel(QWidget):
         battery_info = self.battery_info_widget.get_battery_info()
         manufacturer = battery_info.get("manufacturer", "").strip() or "Unknown"
         battery_name = battery_info.get("name", "").strip() or "Unknown"
-        type_names = ["Current", "Resistance"]
-        type_units = ["A", "ohm"]
+        type_names = ["Current", "Resistance", "Profile"]
+        type_units = ["A", "ohm", "A"]
         discharge_type = self.type_combo.currentIndex()
-        value = self.value_spin.value()
+        value = self.setpoint_value()
         cutoff = self.cutoff_spin.value()
 
         # Create timestamp
@@ -1648,6 +1729,8 @@ class BatteryCapacityPanel(QWidget):
                 "rate_enabled": self.rate_group.isChecked(),
                 "rate_currents": self.rate_currents_edit.text(),
                 "rate_rest_s": self.rate_rest_spin.value(),
+                "profile_path": self.profile_edit.text(),
+                "profile_segments": [[d, c] for d, c in self.profile_segments],
             },
             "battery_info": battery_info,
             "autosave": self.autosave_checkbox.isChecked(),
@@ -1696,6 +1779,7 @@ class BatteryCapacityPanel(QWidget):
             self.rate_group.setChecked(bool(test_config.get("rate_enabled", False)))
             self.rate_currents_edit.setText(str(test_config.get("rate_currents", "0.2")))
             self.rate_rest_spin.setValue(int(test_config.get("rate_rest_s", DEFAULT_REST_S)))
+            self.set_profile(test_config.get("profile_segments"), test_config.get("profile_path", ""))
             if "preset" in test_config and test_config["preset"]:
                 index = self.test_presets_combo.findText(test_config["preset"])
                 if index >= 0:

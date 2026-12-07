@@ -43,6 +43,7 @@ Thumbs.db
 *.db
 *.sqlite
 *.csv
+!resources/load_profiles/*.csv
 *.xlsx
 *.json
 !pyproject.toml
