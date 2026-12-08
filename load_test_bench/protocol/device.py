@@ -4,7 +4,7 @@ import struct
 import threading
 import time
 from enum import Enum, auto
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 import serial
 import serial.tools.list_ports
 
@@ -858,14 +858,24 @@ class USBHIDDevice:
         Returns:
             Response bytes if successful, None otherwise
         """
+        return self._send_and_receive_timed(cmd_type, sub_cmd, data, lock_timeout)[0]
+
+    def _send_and_receive_timed(self, cmd_type: int, sub_cmd: int, data: bytes = b'',
+                                lock_timeout: Optional[float] = None) -> Tuple[Optional[bytes], float]:
+        """Like _send_and_receive, plus the time.monotonic() when the response was read.
+
+        The time is taken while the device lock is still held, so it is ordered against
+        any setpoint command sent by another thread (pulse test).
+        """
+        received_at = time.monotonic()
         if not self.is_connected:
-            return None
+            return None, received_at
 
         # Try to acquire lock with timeout
         acquired = self._lock.acquire(blocking=True, timeout=lock_timeout if lock_timeout else -1)
         if not acquired:
             self._debug("WARN", f"Lock timeout acquiring lock for cmd {cmd_type:02x}/{sub_cmd:02x}")
-            return None
+            return None, received_at
 
         try:
             cmd = self._build_command(cmd_type, sub_cmd, data)
@@ -876,21 +886,22 @@ class USBHIDDevice:
 
             # Read response
             response = self._device.read(64, timeout_ms=500)
+            received_at = time.monotonic()  # Still under the lock
             if response:
                 response = bytes(response)
                 self._debug("RECV", f"Raw response ({len(response)} bytes): {response[:16].hex()}")
                 if response[0] == self.RESP_HEADER and response[1] == self.PROTO_VERSION:
                     self._debug("RECV", f"Resp {response[2]:02x}/{response[3]:02x}", response[:16])
-                    return response
+                    return response, received_at
                 else:
                     self._debug("WARN", f"Unexpected header: {response[:8].hex()}")
             else:
                 self._debug("WARN", "No response received")
-            return None
+            return None, received_at
 
         except Exception as e:
             self._debug("ERROR", f"Communication error: {e}")
-            return None
+            return None, received_at
         finally:
             self._lock.release()
 
@@ -1021,6 +1032,14 @@ class USBHIDDevice:
             battery_r_ohm=battery_resistance,
         )
 
+    # The COUNTERS payload must reach the load on/off flag at offset 48
+    COUNTERS_MIN_PAYLOAD = 49
+
+    def _counters_complete(self, response: Optional[bytes]) -> bool:
+        """True for a COUNTERS reply that holds voltage, current and the load flag."""
+        return (response is not None and len(response) >= 4 + self.COUNTERS_MIN_PAYLOAD
+                and response[3] == self.SUB_CMD_COUNTERS)
+
     def _parse_counters(self, payload: bytes) -> dict:
         """Parse counter data response (sub-cmd 0x05)."""
         # Payload structure (little-endian integers):
@@ -1137,8 +1156,13 @@ class USBHIDDevice:
                 # Request counters first
                 # OEM app sends data bytes 0b 00 8c with every query
                 counters = None
-                counter_resp = self._send_and_receive(self.CMD_TYPE_QUERY, self.SUB_CMD_COUNTERS, b'\x0b\x00\x8c')
-                if counter_resp:
+                # Voltage, current and load state come from COUNTERS: stamp them when they arrive,
+                # under the device lock (a setpoint may change right after it is released)
+                counter_resp, counters_at = self._send_and_receive_timed(
+                    self.CMD_TYPE_QUERY, self.SUB_CMD_COUNTERS, b'\x0b\x00\x8c')
+                # Only a complete COUNTERS reply is a measurement: a short one would parse as
+                # zeros (0 V, load off) and look like a battery that switched off
+                if self._counters_complete(counter_resp):
                     counters = self._parse_counters(counter_resp[4:62])
 
                 # Request live data
@@ -1146,6 +1170,9 @@ class USBHIDDevice:
                 if response:
                     payload = response[4:62]
                     status = self._parse_live_data(payload, counters)
+                    status.received_at = counters_at if counters else time.monotonic()
+                    # Without COUNTERS, current and load state are placeholders, not measurements
+                    status.measurement_valid = counters is not None
 
                     self._last_status = status
                     self._debug("PARSE", f"Status: {status.voltage_v:.2f}V {status.current_a:.3f}A T={status.mosfet_temp_c}C Load={'ON' if status.load_on else 'OFF'}{' UREG' if status.ureg else ''}")

@@ -1,0 +1,5 @@
+# ESP32 sensor node, COARSE: Wi-Fi on for a few seconds, then light sleep. The real
+# transmit peaks last milliseconds; the DL24P can only replay the average shape.
+duration_s, current_a
+5, 0.15
+25, 0.03

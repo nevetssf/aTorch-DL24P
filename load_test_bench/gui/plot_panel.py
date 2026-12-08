@@ -451,6 +451,25 @@ class PlotPanel(QWidget):
         for slot in self.AXIS_SLOTS:
             self._update_axis_appearance(slot)
 
+    # Series the DL24P does not report over Bluetooth (would plot as zeros)
+    BLE_UNAVAILABLE_SERIES = ("R Battery", "Temp External",
+                              "Set Current", "Set Voltage", "Set Power", "Set Resistance")
+
+    def set_ble_mode(self, enabled: bool) -> None:
+        """Disable plot series that are not available over Bluetooth."""
+        combos = list(self._axis_dropdowns.values()) + [self.x_axis_combo]
+        for combo in combos:
+            model = combo.model()
+            for name in self.BLE_UNAVAILABLE_SERIES:
+                idx = combo.findText(name)
+                if idx < 0:
+                    continue
+                item = model.item(idx)
+                item.setEnabled(not enabled)
+                item.setToolTip("Not reported by the device over Bluetooth" if enabled else "")
+            if enabled and combo.currentText() in self.BLE_UNAVAILABLE_SERIES:
+                combo.setCurrentText("Time" if combo is self.x_axis_combo else "Voltage")
+
     def _on_x_axis_changed(self, param_name: str) -> None:
         """Handle X-axis parameter selection change."""
         self._x_axis_param = param_name

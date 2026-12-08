@@ -264,7 +264,7 @@ See [TODO.md](TODO.md) for items being worked on.
 
 **Current Limitations:**
 - **macOS power-cycle initialization:** After power-cycling the DL24P, run `usb_prepare.py` once before using the app (see Quick Start above). This is not needed on Windows, where the OS sends the required HID class requests automatically during USB enumeration.
-- Bluetooth/serial connection not fully functional (use USB HID instead)
+- Bluetooth LE is limited by the device firmware: low-resolution readings and load on/off only; current, cutoff and mode must be set on the device (use USB HID for tests)
 - Device timing readout may need calibration
 - Some device commands may not work over USB HID (e.g., Reset Counters)
 

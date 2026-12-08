@@ -6,6 +6,50 @@ from typing import Optional
 import json
 
 
+
+
+# Readings further apart than this (and than 3x the typical interval) are a
+# logging gap, not load-on time
+MAX_READING_GAP_S = 10.0
+
+
+def active_seconds(readings) -> int:
+    """Time the load was on during a test, from the readings' timestamps.
+
+    Sums the intervals between consecutive readings that end with current
+    flowing, so pauses (load off) and logging gaps are not counted. The
+    device's own runtime counter is not used: it is reset at test start and
+    the first readings may still carry the old value. Accepts Reading objects
+    or reading dicts.
+    """
+    def get(r, key):
+        return r.get(key) if isinstance(r, dict) else getattr(r, key, None)
+
+    points = []
+    for reading in readings:
+        ts = get(reading, "timestamp")
+        if isinstance(ts, str):
+            try:
+                ts = datetime.fromisoformat(ts)
+            except ValueError:
+                continue
+        if ts is not None:
+            points.append((ts, get(reading, "current_a") or 0))
+
+    intervals = sorted(
+        dt for dt in ((b[0] - a[0]).total_seconds() for a, b in zip(points, points[1:])) if dt > 0)
+    if not intervals:
+        return 0
+    # The logging interval is configurable (1-10 s or more), so the gap limit follows it
+    max_gap = max(MAX_READING_GAP_S, 3 * intervals[(len(intervals) - 1) // 2])  # lower median
+
+    total = 0.0
+    for (t0, _), (t1, current) in zip(points, points[1:]):
+        dt = (t1 - t0).total_seconds()
+        if current > 0.001 and 0 < dt <= max_gap:
+            total += dt
+    return int(round(total))
+
 @dataclass
 class Reading:
     """A single data point from the device."""
