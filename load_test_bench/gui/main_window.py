@@ -6,6 +6,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+import time
 from typing import Optional
 from PySide6.QtWidgets import (
     QMainWindow,
@@ -25,14 +26,26 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon,
     QGroupBox,
 )
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal, Slot, QThread
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal, Slot, QThread, QEventLoop
 from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QIcon
 
 from ..protocol.device import Device, USBHIDDevice, DeviceError
+from ..protocol.ble_device import BLEDevice
 from ..protocol.atorch_protocol import DeviceStatus
 from .control_panel import ConnectionType
 from ..data.database import Database
-from ..data.models import TestSession, Reading
+from ..data.models import TestSession, Reading, active_seconds
+from ..automation.cutoff_check import check_cutoff
+from ..automation.temp_cutoff import DEFAULT_LIMIT_C, TempCutoff, clamp_limit, probe_connected
+from ..automation.temp_compensation import battery_temperature, loaded_temperature
+from ..automation.pulse_test import TEMPERATURE
+from ..automation.event_command import TEMP_CUTOFF, TEMP_LIMIT, VOLTAGE_REACHED, run_command_async
+from ..automation.resistance_rating import current_levels, step_resistances
+from ..automation.c_rate_check import MAX_C_RATE_DISCHARGE, estimated_cr_current, check_c_rate
+from ..automation.plausibility import capacity_for_limits
+
+# A live reading older than this is not used for the safety checks
+LIVE_VOLTAGE_MAX_AGE_S = 3.0
 from ..data.export import export_csv, export_json, export_excel
 from ..automation.test_runner import TestRunner, TestProgress
 from ..config import get_data_dir
@@ -55,6 +68,8 @@ from .battery_load_panel import BatteryLoadPanel
 from .power_bank_panel import PowerBankPanel
 from .charger_panel import ChargerPanel
 from .battery_charger_panel import BatteryChargerPanel
+from .monitor_panel import MonitorPanel
+from .battery_history_dialog import BatteryHistoryDialog
 
 
 class MainWindow(QMainWindow):
@@ -65,7 +80,13 @@ class MainWindow(QMainWindow):
     test_progress = Signal(TestProgress)
     debug_message = Signal(str, str, bytes)  # event_type, message, data
     error_occurred = Signal(str)  # error message
+    ble_link_changed = Signal(bool)  # Bluetooth link lost (False) / restored (True)
     prepare_needed = Signal()  # device needs USB prepare (no response detected)
+    event_command_finished = Signal(str, object, str)  # event, exit code (None = timed out), output
+
+    # Bottom tabs when only their index was saved (automation_tab_index without automation_tab_name)
+    LEGACY_TAB_NAMES = ("Battery Capacity", "Power Bank Capacity", "Battery Load", "Charger Load",
+                        "Battery Charger Output", "History")
 
     DEBUG_LOG_FILE = str(Path(__file__).resolve().parent.parent.parent / "debug.log")
 
@@ -99,6 +120,7 @@ class MainWindow(QMainWindow):
         self.device = None  # Created on connect based on type
         self._serial_device = Device()  # Serial device instance
         self._hid_device = USBHIDDevice() if USBHIDDevice.is_available() else None
+        self._ble_device = BLEDevice() if BLEDevice.is_available() else None
         self.database = Database()
         self.test_runner = None  # Created after device selection
         self._test_viewer_process = None  # Track Test Viewer process
@@ -136,6 +158,9 @@ class MainWindow(QMainWindow):
         self._awaiting_first_status = False  # True after connect, cleared on first response
         self._last_device_voltage = None  # Last voltage reading from device
         self._notification_settings = self._load_notification_settings()
+        self._ext_temp_cutoff = TempCutoff(self._notification_settings.get("ext_temp_cutoff_c", DEFAULT_LIMIT_C))
+        self._monitor_running = False  # Monitor tab: logging with the load off
+        self._monitor_load_warned = False
 
         # Setup
         self._setup_alerts()
@@ -263,9 +288,19 @@ class MainWindow(QMainWindow):
         # Re-enable input fields on all test panels
         for panel in [self.battery_capacity_panel, self.battery_load_panel,
                       self.battery_charger_panel,
-                      self.charger_panel, self.power_bank_panel]:
+                      self.charger_panel, self.power_bank_panel, self.monitor_panel]:
             if hasattr(panel, 'set_inputs_enabled'):
                 panel.set_inputs_enabled(True)
+
+        # Bluetooth: mode buttons and sweep-test tabs stay unavailable
+        if self.control_panel.connection_type == ConnectionType.BLE:
+            for btn in (self.control_panel.cc_btn, self.control_panel.cp_btn,
+                        self.control_panel.cv_btn, self.control_panel.cr_btn):
+                btn.setEnabled(False)
+            for panel in (self.battery_load_panel, self.charger_panel, self.battery_charger_panel):
+                idx = self.bottom_tabs.indexOf(panel)
+                if idx >= 0:
+                    self.bottom_tabs.setTabEnabled(idx, False)
 
     def _send_notification(self, title: str, message: str, event: str = "ended") -> str:
         """Send notifications via configured channels (macOS, ntfy, Pushover).
@@ -275,6 +310,7 @@ class MainWindow(QMainWindow):
             message: Notification body
             event: Event type — "started", "ended", or "aborted". Push notifications
                    (ntfy/Pushover) are only sent if the corresponding checkbox is enabled.
+                   "safety" (temperature cutoff, Monitor events) has no checkbox: always sent.
                    macOS desktop notification always fires.
 
         Returns:
@@ -351,6 +387,8 @@ class MainWindow(QMainWindow):
         device.set_debug_callback(self._on_device_debug)
         if hasattr(device, 'set_prepare_callback'):
             device.set_prepare_callback(self._on_prepare_needed)
+        if hasattr(device, 'set_connection_callback'):
+            device.set_connection_callback(self.ble_link_changed.emit)
 
     def _create_ui(self) -> None:
         """Create the main UI layout."""
@@ -476,16 +514,29 @@ class MainWindow(QMainWindow):
         charger_idx = self.bottom_tabs.addTab(self.battery_charger_panel, "Battery Charger Output")
         self.bottom_tabs.setTabToolTip(charger_idx, "Monitor and log battery charging sessions")
 
+        self.monitor_panel = MonitorPanel()
+        monitor_idx = self.bottom_tabs.addTab(self.monitor_panel, "Monitor")
+        self.bottom_tabs.setTabToolTip(
+            monitor_idx, "Log voltage and the external temperature with the load off (e.g. a battery on a charger)")
+        self.monitor_panel.start_requested.connect(self._on_monitor_start)
+        self.monitor_panel.stop_requested.connect(self._on_monitor_stop)
+        self.event_command_finished.connect(self._on_event_command_finished)
+
         # Track WIP tabs so they stay disabled at all times
         self._wip_tab_indices = set()
 
         self.history_panel = HistoryPanel(self.database)
         self.history_panel.json_file_selected.connect(self._on_history_json_selected)
+        self.history_panel.battery_history_requested.connect(self._show_battery_history)
         history_idx = self.bottom_tabs.addTab(self.history_panel, "History")
         self.bottom_tabs.setTabToolTip(history_idx, "Browse and load saved test results")
 
         # Auto-refresh history panel when tab is activated
         self.bottom_tabs.currentChanged.connect(self._on_tab_changed)
+
+        # Live voltage for the cutoff sanity check at test start
+        self.battery_capacity_panel.live_voltage_provider = self._live_battery_voltage
+        self.battery_load_panel.live_voltage_provider = self._live_battery_voltage
 
         # Connect automation panel signals
         self.battery_capacity_panel.start_test_requested.connect(self._on_automation_start)
@@ -547,10 +598,12 @@ class MainWindow(QMainWindow):
         self.connection_changed.connect(self._update_ui_connection)
         self.test_progress.connect(self.battery_capacity_panel.update_progress)
         self.error_occurred.connect(self._show_error_message)
+        self.ble_link_changed.connect(self._on_ble_link_changed)
         self.prepare_needed.connect(self._run_usb_prepare)
 
         # Connect control panel signals
         self.control_panel.connect_requested.connect(self._connect_device)
+        self.control_panel.connection_type_changed.connect(self._on_connection_type_changed)
         self.control_panel.disconnect_requested.connect(self._disconnect_device)
         self.status_panel.logging_toggled.connect(self._toggle_logging)
         self.status_panel.sample_time_changed.connect(self._set_sample_interval)
@@ -635,6 +688,11 @@ class MainWindow(QMainWindow):
         test_viewer_action = QAction("Test &Viewer", self)
         test_viewer_action.triggered.connect(self._launch_test_viewer)
         tools_menu.addAction(test_viewer_action)
+
+        battery_history_action = QAction("Battery &History...", self)
+        battery_history_action.setToolTip("All saved tests of one battery (by Serial Number): capacity and resistance over time")
+        battery_history_action.triggered.connect(lambda: self._show_battery_history())
+        tools_menu.addAction(battery_history_action)
 
         # View menu
         view_menu = menubar.addMenu("&View")
@@ -747,6 +805,33 @@ class MainWindow(QMainWindow):
         folder_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(data_dir))))
         self.statusbar.addPermanentWidget(folder_btn)
 
+    @Slot(str)
+    def _on_connection_type_changed(self, connection_type: str) -> None:
+        """Adapt test panels to what the selected transport can control."""
+        is_ble = connection_type == ConnectionType.BLE
+        for panel in (self.battery_capacity_panel, self.battery_load_panel, self.charger_panel,
+                      self.battery_charger_panel, self.power_bank_panel):
+            if hasattr(panel, "set_ble_mode"):
+                panel.set_ble_mode(is_ble)
+        self.status_panel.set_ble_mode(is_ble)
+        self.plot_panel.set_ble_mode(is_ble)
+
+        # Sweep tests need setpoint control, which Bluetooth does not offer
+        sweep_panels = (self.battery_load_panel, self.charger_panel, self.battery_charger_panel)
+        if is_ble and self.bottom_tabs.currentWidget() in sweep_panels:
+            self.bottom_tabs.setCurrentWidget(self.battery_capacity_panel)
+        if not hasattr(self, "_sweep_tab_tooltips"):
+            self._sweep_tab_tooltips = {}
+        for panel in sweep_panels:
+            idx = self.bottom_tabs.indexOf(panel)
+            if idx < 0:
+                continue
+            self._sweep_tab_tooltips.setdefault(panel, self.bottom_tabs.tabToolTip(idx))
+            self.bottom_tabs.setTabEnabled(idx, not is_ble)
+            self.bottom_tabs.setTabToolTip(
+                idx, "Not available over Bluetooth (needs USB HID)" if is_ble
+                else self._sweep_tab_tooltips[panel])
+
     @Slot()
     @Slot(str)
     def _connect_device(self, connection_type = None) -> None:
@@ -770,6 +855,14 @@ class MainWindow(QMainWindow):
                     )
                     return
                 self.device = self._hid_device
+            elif connection_type == ConnectionType.BLE:
+                if self._ble_device is None:
+                    QMessageBox.warning(
+                        self, "Connection Error",
+                        "Bluetooth LE support not available. Install bleak: pip install bleak"
+                    )
+                    return
+                self.device = self._ble_device
             else:
                 self.device = self._serial_device
 
@@ -779,8 +872,11 @@ class MainWindow(QMainWindow):
             # Update control panel's device reference
             self.control_panel.device = self.device
 
-            # Connect
-            self.device.connect(port)
+            # Connect (Bluetooth can take many seconds: keep the GUI responsive meanwhile)
+            if isinstance(self.device, BLEDevice):
+                self._connect_ble_responsive(port)
+            else:
+                self.device.connect(port)
 
             # Create/update test runner with connected device
             self.test_runner = TestRunner(self.device, self.database)
@@ -798,8 +894,16 @@ class MainWindow(QMainWindow):
             self.connection_changed.emit(True)
             # Update main group title with device name
             self._update_main_group_title()
-            conn_type_str = "USB HID" if connection_type == ConnectionType.USB_HID else "Serial"
-            self.statusbar.showMessage(f"Connected ({conn_type_str}) — trying to communicate with device...")
+            conn_type_str = {
+                ConnectionType.USB_HID: "USB HID",
+                ConnectionType.BLE: "Bluetooth LE",
+            }.get(connection_type, "Serial")
+            if connection_type == ConnectionType.BLE:
+                self.statusbar.showMessage(
+                    "Connected (Bluetooth LE) — set current/mode on the device; "
+                    "cutoff/time limit enforced by the app")
+            else:
+                self.statusbar.showMessage(f"Connected ({conn_type_str}) — trying to communicate with device...")
             self._awaiting_first_status = True
         except DeviceError as e:
             QMessageBox.warning(self, "Connection Error", str(e))
@@ -814,7 +918,9 @@ class MainWindow(QMainWindow):
             self.control_panel.power_switch.setChecked(False)
             self.control_panel._update_power_labels(False)
 
-        # Stop logging if active
+        # Stop logging if active (a Monitor run is saved first)
+        if self._monitor_running:
+            self._on_monitor_stop()
         if self._test_logging:
             self._stop_test_logging()
         if self._manual_logging:
@@ -969,6 +1075,245 @@ class MainWindow(QMainWindow):
                 self._update_test_complete_alert_state(False)
                 self._logging_start_time = None
 
+    def _temp_cutoff_enabled(self) -> bool:
+        return bool(self._notification_settings.get("ext_temp_cutoff_enabled", False))
+
+    def _confirm_temp_probe(self) -> bool:
+        """At Start, before the load is switched on: False if the user cancels a test without a probe.
+
+        Called once per test (not per logging start), so a stepped test or a resume asks no more.
+        """
+        self._ext_temp_cutoff.reset()
+        self._temp_cutoff_tripped = False
+        if not self._temp_cutoff_enabled():
+            return True
+        if self._is_ble():
+            text = ("The temperature cutoff is on, but over Bluetooth the DL24P reports no external "
+                    "temperature.\n\nThe test would run without temperature protection. Use USB for it.")
+        else:
+            status = self.device.last_status if self.device else None
+            temp = getattr(status, "ext_temp_c", None) if status is not None else None
+            if status is None or probe_connected(temp):
+                return True
+            text = ("The temperature cutoff is on, but the external probe seems disconnected "
+                    f"(it reads {temp:.1f} °C, the DL24P's value without a probe).\n\n"
+                    "The test would run without temperature protection. Connect the probe to the "
+                    "DL24P and tape it to the battery.")
+        answer = QMessageBox.warning(
+            self, "Temperature Probe", text + "\n\nStart the test anyway?",
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        return answer == QMessageBox.StandardButton.Ok
+
+    def _check_ext_temp_cutoff(self, status) -> None:
+        """During a test: switch the load off when the external probe reaches the limit."""
+        # Battery Charger pauses logging between steps with the load on: it counts as a test too
+        charger_running = getattr(self.battery_charger_panel, "_test_running", False)
+        if not (self._test_logging or charger_running) or not self._temp_cutoff_enabled():
+            return
+        if not getattr(status, "measurement_valid", True) or not status.load_on:
+            return
+        self._ext_temp_cutoff.limit_c = clamp_limit(
+            self._notification_settings.get("ext_temp_cutoff_c", DEFAULT_LIMIT_C))
+        if not self._ext_temp_cutoff.update(getattr(status, "ext_temp_c", None)):
+            return
+        self._ext_temp_cutoff.reset()
+        self._temp_cutoff_tripped = True  # The load-off detection reports this reason
+        temp, limit = status.ext_temp_c, self._ext_temp_cutoff.limit_c
+        off = False
+        try:
+            off = self.device.turn_off() is not False if self.device else False
+        except Exception as e:
+            print(f"Temperature cutoff: failed to turn off load: {e}")
+        command_note = self._run_event_command(TEMP_CUTOFF, {"temp_c": temp, "limit_c": limit,
+                                                             "voltage_v": getattr(status, "voltage_v", None)})
+        if self.battery_load_panel._test_running:
+            self.battery_load_panel.note_temperature_cutoff()  # A Pulse test records the reason
+        if charger_running:
+            # Its next step would switch the load on again: end the test (saves it)
+            self.battery_charger_panel._abort_test(reason="Temperature Cutoff")
+        # Otherwise the load-off detection ends the running test and saves it
+        message = (f"External temperature {temp:.1f} °C reached the {limit:g} °C cutoff: "
+                   + ("load switched off." if off else "the load could NOT be switched off!") + command_note)
+        self.statusbar.showMessage(message)
+        self._send_notification("Load Test Bench", message, event="safety")
+        QTimer.singleShot(0, lambda: QMessageBox.warning(
+            self, "Temperature Cutoff",
+            message + ("" if off else "\n\nSwitch the load off on the DL24P now.")))
+
+    def _run_event_command(self, event: str, values: dict) -> str:
+        """Run the event command from Settings (if set) in the background.
+
+        Returns a note for the event's message: "" without a command, otherwise whether it started.
+        """
+        command = (self._notification_settings.get("event_command") or "").strip()
+        if not command:
+            return ""
+        try:
+            run_command_async(command, event, values,
+                              on_done=lambda code, out: self.event_command_finished.emit(event, code, out))
+        except (ValueError, OSError) as e:
+            print(f"Event command ({event}) could not be started: {e}")
+            return f" The event command could NOT be started: {e}."
+        return " Event command started."
+
+    @Slot(str, object, str)
+    def _on_event_command_finished(self, event: str, code, output: str) -> None:
+        if output:
+            print(f"Event command ({event}) output:\n{output}")
+        if code == 0:
+            self.statusbar.showMessage(f"Event command ({event}) finished")
+            return
+        result = "timed out and was killed" if code is None else f"failed (exit code {code})"
+        message = f"Event command ({event}) {result}"
+        print(message)
+        self.statusbar.showMessage(message)
+        self._send_notification("Load Test Bench", message, event="safety")
+
+    def _set_monitor_plot_axes(self) -> None:
+        self.plot_panel.x_axis_combo.setCurrentText("Time")
+        if "Y" in self.plot_panel._axis_dropdowns:
+            self.plot_panel._axis_dropdowns["Y"].setCurrentText("Voltage")
+            self.plot_panel._axis_checkboxes["Y"].setChecked(True)
+        if "Y1" in self.plot_panel._axis_dropdowns:
+            self.plot_panel._axis_dropdowns["Y1"].setCurrentText("Temp External")
+            self.plot_panel._axis_checkboxes["Y1"].setChecked(True)
+
+    def _show_battery_history(self, serial: Optional[str] = None) -> None:
+        """Battery History window (non-modal, one at a time), showing the given battery."""
+        dialog = getattr(self, "_battery_history_dialog", None)
+        if dialog is None:
+            dialog = BatteryHistoryDialog(get_data_dir() / "test_data", serial, self)
+            dialog.test_selected.connect(self._on_battery_history_test_selected)
+            self._battery_history_dialog = dialog
+        else:
+            dialog.refresh(serial or dialog.current_serial())
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _test_active(self) -> bool:
+        """A test (or its start countdown) is running: loading a saved file would replace its data."""
+        if self._test_logging or self._monitor_running:
+            return True
+        for name in ("_start_delay_timer", "_pb_start_delay_timer", "_bl_start_delay_timer",
+                     "_cl_start_delay_timer", "_bc_start_delay_timer"):
+            if getattr(self, name, None) is not None:
+                return True
+        return any(getattr(self.bottom_tabs.widget(i), "_test_running", False)
+                   for i in range(self.bottom_tabs.count()))
+
+    def _on_battery_history_test_selected(self, file_path: str, test_panel_type: str) -> None:
+        if self._test_active():
+            # The History tab is disabled during a test for the same reason
+            self.statusbar.showMessage("A test is running: saved tests can be loaded after it ends")
+            return
+        self._on_history_json_selected(file_path, test_panel_type)
+
+    @Slot()
+    def _on_monitor_start(self) -> None:
+        """Monitor tab Start: log with the load off."""
+        if self._monitor_running or self._test_logging:
+            return
+        if not self.device or not self.device.is_connected:
+            if not self._try_auto_connect():
+                return
+        if self.monitor_panel.temp_limit_c() is not None:
+            status = self.device.last_status
+            temp = getattr(status, "ext_temp_c", None) if status is not None else None
+            problem = None
+            if self._is_ble():
+                problem = "over Bluetooth the DL24P reports no external temperature"
+            elif status is not None and not probe_connected(temp):
+                problem = f"the external probe seems disconnected (it reads {temp:.1f} °C)" \
+                    if isinstance(temp, (int, float)) else "the external probe seems disconnected"
+            if problem:
+                answer = QMessageBox.warning(
+                    self, "Temperature Probe",
+                    f"The temperature event is on, but {problem}.\n\nStart monitoring anyway?",
+                    QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel)
+                if answer != QMessageBox.StandardButton.Ok:
+                    return
+        # The load stays off: the battery is only watched
+        off = False
+        try:
+            off = self.device.turn_off() is not False
+        except Exception as e:
+            print(f"Monitor: failed to turn off load: {e}")
+        if not off:
+            QMessageBox.critical(self, "Monitor",
+                                 "The load could not be switched off, so monitoring was not started.")
+            return
+        self.control_panel.power_switch.setChecked(False)
+        self._monitor_load_warned = False
+        self._clear_data()
+        self._last_completed_session = None
+        name = self.monitor_panel.get_info()["name"] or "Monitor"
+        self._start_test_logging("monitor", f"Monitor: {name} {datetime.now():%Y-%m-%d %H:%M}")
+        self._monitor_running = True
+        self.monitor_panel.set_running(True)
+        self._disable_controls_during_test()
+        self.control_panel.power_switch.setEnabled(False)
+        self._set_monitor_plot_axes()
+        self.statusbar.showMessage("Monitoring started (load off)")
+
+    @Slot()
+    def _on_monitor_stop(self) -> None:
+        """Monitor tab Stop: save the run and end logging."""
+        if not self._monitor_running:
+            return
+        self._monitor_running = False
+        num_readings = len(self._accumulated_readings)
+        saved_path = None
+        if self._accumulated_readings:
+            saved_path = self._write_test_json(
+                self.monitor_panel.generate_test_filename(), self.monitor_panel.get_test_config(),
+                self.monitor_panel.get_info(), list(self._accumulated_readings),
+                test_panel_type="monitor", summary_extra=self.monitor_panel.summary_extra())
+        self._stop_test_logging()
+        self.monitor_panel.set_running(False)
+        self._enable_controls_after_test()
+        self.control_panel.power_switch.setEnabled(bool(self.device and self.device.is_connected))
+        self.history_panel.refresh()
+        parts = [f"Monitoring stopped. Logged {num_readings} readings."]
+        if saved_path:
+            parts.append(f"Saved {Path(saved_path).name}.")
+        self.statusbar.showMessage(" ".join(parts))
+
+    def _on_monitor_event(self, event: str, values: dict) -> None:
+        """A Monitor event fired (once per run): notify and run the event command."""
+        name = self.monitor_panel.get_info()["name"] or "Monitor"
+        if event == TEMP_LIMIT:
+            message = (f"{name}: external temperature {values['temp_c']:.1f} °C reached the "
+                       f"{values['limit_c']:g} °C limit.")
+        elif event == VOLTAGE_REACHED:
+            message = f"{name}: voltage {values['voltage_v']:.3f} V reached {values['limit_v']:g} V."
+        else:
+            message = f"{name}: {event}"
+        message += self._run_event_command(event, values)
+        self.statusbar.showMessage(message)
+        self._send_notification("Load Test Bench", message, event="safety")
+        QTimer.singleShot(0, lambda: QMessageBox.warning(self, "Monitor", message))
+
+    def _check_monitor_load_off(self, status) -> None:
+        """Monitor: the load must stay off (it could be switched on with the DL24P's own button)."""
+        if not status.load_on:
+            return
+        off = False
+        try:
+            off = self.device.turn_off() is not False if self.device else False
+        except Exception as e:
+            print(f"Monitor: failed to turn off load: {e}")
+        if self._monitor_load_warned:
+            return  # Warned once; keep switching it off
+        self._monitor_load_warned = True
+        message = ("Monitor: the load was switched on (e.g. on the DL24P) and would discharge the battery: "
+                   + ("switched off again." if off else "it could NOT be switched off, switch it off now!"))
+        self.statusbar.showMessage(message)
+        self._send_notification("Load Test Bench", message, event="safety")
+        QTimer.singleShot(0, lambda: QMessageBox.warning(self, "Monitor", message))
+
     def _start_test_logging(self, test_type: str, name: str) -> None:
         """Start logging for an automated test.
 
@@ -989,6 +1334,8 @@ class MainWindow(QMainWindow):
             self._current_session = None
 
         self._test_logging = True
+        self._ext_temp_cutoff.reset()
+        self._test_over_ble = self._is_ble()  # transport the test runs on (used when saving)
         self._logging_start_time = datetime.now()
         self._current_session = TestSession(
             name=name,
@@ -1184,7 +1531,8 @@ class MainWindow(QMainWindow):
             pass  # Silent fail for background auto-save
 
     def _write_test_json(self, filename: str, test_config: dict, battery_info: dict,
-                         readings: list, test_panel_type: str = "battery_capacity") -> Optional[str]:
+                         readings: list, test_panel_type: str = "battery_capacity",
+                         summary_extra: Optional[dict] = None) -> Optional[str]:
         """Write test data to JSON file (thread-safe, no GUI access).
 
         Args:
@@ -1197,6 +1545,10 @@ class MainWindow(QMainWindow):
         Returns:
             Path to saved file, or None if failed
         """
+        # Use the transport the test ran on, not the one selected now
+        if getattr(self, "_test_over_ble", self._is_ble()):
+            test_config = self._ble_test_config(test_config, readings)
+
         # Ensure .json extension
         if not filename.endswith('.json'):
             filename += '.json'
@@ -1218,7 +1570,7 @@ class MainWindow(QMainWindow):
                 "total_readings": len(readings_data),
                 "start_time": first_reading["timestamp"],
                 "end_time": final_reading["timestamp"],
-                "total_runtime_seconds": final_reading["runtime_s"] - first_reading["runtime_s"],
+                "total_runtime_seconds": active_seconds(readings_data),
             }
 
             # Add final values for non-battery-charger tests
@@ -1268,6 +1620,8 @@ class MainWindow(QMainWindow):
                     print(f"Warning: Could not calculate battery resistance: {e}")
         else:
             summary = {"total_readings": 0}
+        if summary_extra:
+            summary.update(summary_extra)
 
         test_data = {
             "test_panel_type": test_panel_type,
@@ -1557,6 +1911,8 @@ class MainWindow(QMainWindow):
                 pass
 
         settings["automation_tab_index"] = self.bottom_tabs.currentIndex()
+        # By name: the index changes when a tab is added
+        settings["automation_tab_name"] = self.bottom_tabs.tabText(self.bottom_tabs.currentIndex())
         settings["automation_collapsed"] = not self.bottom_tabs.isVisible()
 
         try:
@@ -1580,7 +1936,14 @@ class MainWindow(QMainWindow):
 
         # Restore selected tab
         tab_index = settings.get("automation_tab_index", 0)
-        if 0 <= tab_index < self.bottom_tabs.count():
+        tab_names = [self.bottom_tabs.tabText(i) for i in range(self.bottom_tabs.count())]
+        if settings.get("automation_tab_name") in tab_names:
+            tab_index = tab_names.index(settings["automation_tab_name"])
+        elif isinstance(tab_index, int) and 0 <= tab_index < len(self.LEGACY_TAB_NAMES):
+            # Saved by index only, before tabs were added: the index meant this tab then
+            legacy = self.LEGACY_TAB_NAMES[tab_index]
+            tab_index = tab_names.index(legacy) if legacy in tab_names else 0
+        if isinstance(tab_index, int) and 0 <= tab_index < self.bottom_tabs.count():
             self.bottom_tabs.setCurrentIndex(tab_index)
 
         # Restore collapsed state
@@ -1601,6 +1964,8 @@ class MainWindow(QMainWindow):
             "notify_test_ended": True,
             "notify_test_aborted": True,
             "start_delay": 3,
+            "ext_temp_cutoff_enabled": False,
+            "ext_temp_cutoff_c": DEFAULT_LIMIT_C,
         }
         if not settings_file.exists():
             return defaults
@@ -1731,6 +2096,7 @@ class MainWindow(QMainWindow):
             "battery_charger": self.battery_charger_panel,
             "charger": self.charger_panel,
             "power_bank": self.power_bank_panel,
+            "monitor": self.monitor_panel,
         }
 
         # Switch to the appropriate tab by widget lookup (not index)
@@ -1741,7 +2107,8 @@ class MainWindow(QMainWindow):
                 self.bottom_tabs.setCurrentIndex(tab_index)
 
         # Only load data for battery_capacity, battery_load, battery_charger, charger, and power_bank types (others are placeholders)
-        if test_panel_type not in ("battery_capacity", "battery_load", "battery_charger", "charger", "power_bank"):
+        if test_panel_type not in ("battery_capacity", "battery_load", "battery_charger", "charger", "power_bank",
+                                   "monitor"):
             self.statusbar.showMessage(f"Selected {test_panel_type.replace('_', ' ').title()} test file (panel not yet implemented)")
             return
 
@@ -1770,6 +2137,15 @@ class MainWindow(QMainWindow):
         # Handle power_bank test type
         if test_panel_type == "power_bank":
             self._load_power_bank_history(file_path, data)
+            return
+
+        if test_panel_type == "monitor":
+            self.monitor_panel.load_saved(data)
+            self._set_monitor_plot_axes()
+            readings = data.get("readings", [])
+            if readings:
+                self._on_session_loaded(readings)
+            self.statusbar.showMessage(f"Loaded Monitor run: {Path(file_path).name}")
             return
 
         # Load test configuration into automation panel
@@ -1827,6 +2203,8 @@ class MainWindow(QMainWindow):
         # Load test configuration into battery load panel
         self.battery_load_panel._loading_settings = True
         try:
+            # The loaded verdict (completed, pulse result) is what Save writes back
+            self.battery_load_panel.restore_saved_result(data.get("summary", {}), data.get("readings", []))
             test_config = data.get("test_config", {})
             if "load_type" in test_config:
                 self.battery_load_panel.load_type_combo.setCurrentText(test_config["load_type"])
@@ -1843,6 +2221,8 @@ class MainWindow(QMainWindow):
                 self.battery_load_panel.dwell_time_spin.setValue(test_config["settle_time"])
             if "voltage_cutoff" in test_config:
                 self.battery_load_panel.v_cutoff_spin.setValue(test_config["voltage_cutoff"])
+            if "pulse_width_ms" in test_config:
+                self.battery_load_panel.pulse_width_spin.setValue(int(test_config["pulse_width_ms"]))
 
             # Load battery info
             battery_info = data.get("battery_info", {})
@@ -1858,6 +2238,7 @@ class MainWindow(QMainWindow):
                 "Current": "Current",
                 "Power": "Power",
                 "Resistance": "R Load",
+                "Pulse": "Time",
             }
             x_axis = x_axis_map.get(load_type, "Current")
             self.plot_panel.x_axis_combo.setCurrentText(x_axis)
@@ -1919,8 +2300,8 @@ class MainWindow(QMainWindow):
 
                 # Update Test Summary table
                 runtime_s = summary.get("total_runtime_seconds", 0)
-                if not runtime_s and readings:
-                    runtime_s = int(readings[-1].get("runtime_s", 0))
+                if (not runtime_s or runtime_s < 0) and readings:
+                    runtime_s = active_seconds(readings)
 
                 self.battery_load_panel.update_test_summary(
                     runtime_s=runtime_s,
@@ -1928,7 +2309,16 @@ class MainWindow(QMainWindow):
                     min_val=test_config.get("min", 0),
                     max_val=test_config.get("max", 0),
                     resistance_ohm=resistance_ohm,
-                    r_squared=r_squared
+                    r_squared=r_squared,
+                    max_voltage_v=max((r.get("voltage_v") for r in readings if r.get("voltage_v")), default=None),
+                    battery_info=battery_info,
+                    completed=summary.get("completed"),
+                    max_current_a=max((r.get("current_a") or 0 for r in readings), default=None),
+                    levels=current_levels(r.get("current_a") for r in readings),
+                    steps=step_resistances((r.get("current_a"), r.get("voltage_v")) for r in readings),
+                    battery_temp_c=loaded_temperature(readings),
+                    pulse_result=summary.get("pulse_result"),
+                    samples=[(r.get("current_a"), r.get("voltage_v")) for r in readings],
                 )
 
             self.statusbar.showMessage(f"Loaded Battery Load test: {Path(file_path).name}")
@@ -2159,15 +2549,13 @@ class MainWindow(QMainWindow):
             self.battery_load_panel.battery_info_widget.set_battery_info(battery_info)
 
             # Also sync the preset dropdown selection
-            preset_name = self.battery_capacity_panel.battery_info_widget.presets_combo.currentText()
+            src_widget = self.battery_capacity_panel.battery_info_widget
+            preset_name = src_widget.presets_combo.currentText()
             if preset_name and not preset_name.startswith("---"):
-                # Find matching preset in battery load panel
-                index = self.battery_load_panel.battery_info_widget.presets_combo.findText(preset_name)
-                if index >= 0:
-                    # Temporarily block signals to avoid triggering another sync
-                    self.battery_load_panel.battery_info_widget.presets_combo.blockSignals(True)
-                    self.battery_load_panel.battery_info_widget.presets_combo.setCurrentIndex(index)
-                    self.battery_load_panel.battery_info_widget.presets_combo.blockSignals(False)
+                self.battery_load_panel.battery_info_widget.select_preset(preset_name)
+            else:
+                # No preset (e.g. only the category was changed): mirror that
+                self.battery_load_panel.battery_info_widget.clear_preset(src_widget.category_combo.currentText())
 
     @Slot()
     def _sync_battery_info_to_capacity(self) -> None:
@@ -2178,15 +2566,13 @@ class MainWindow(QMainWindow):
             self.battery_capacity_panel.set_battery_info(battery_info)
 
             # Also sync the preset dropdown selection
-            preset_name = self.battery_load_panel.battery_info_widget.presets_combo.currentText()
+            src_widget = self.battery_load_panel.battery_info_widget
+            preset_name = src_widget.presets_combo.currentText()
             if preset_name and not preset_name.startswith("---"):
-                # Find matching preset in automation panel
-                index = self.battery_capacity_panel.battery_info_widget.presets_combo.findText(preset_name)
-                if index >= 0:
-                    # Temporarily block signals to avoid triggering another sync
-                    self.battery_capacity_panel.battery_info_widget.presets_combo.blockSignals(True)
-                    self.battery_capacity_panel.battery_info_widget.presets_combo.setCurrentIndex(index)
-                    self.battery_capacity_panel.battery_info_widget.presets_combo.blockSignals(False)
+                self.battery_capacity_panel.battery_info_widget.select_preset(preset_name)
+            else:
+                # No preset (e.g. only the category was changed): mirror that
+                self.battery_capacity_panel.battery_info_widget.clear_preset(src_widget.category_combo.currentText())
 
     @Slot(int, float, float, int)
     def _on_automation_start(self, discharge_type: int, value: float, voltage_cutoff: float, duration_s: int) -> None:
@@ -2204,7 +2590,10 @@ class MainWindow(QMainWindow):
                 self._start_delay_timer.stop()
                 self._start_delay_timer.deleteLater()
                 self._start_delay_timer = None
-            # Stop request - save data and turn off logging
+            # Stop request - turn off the load, save data and turn off logging
+            if self.device and self.device.is_connected:
+                self.device.turn_off()
+                self.control_panel.power_switch.setChecked(False)
             num_readings = len(self._accumulated_readings)
             saved_path = None
             if self._test_logging:
@@ -2237,8 +2626,12 @@ class MainWindow(QMainWindow):
         # Auto-connect if DL24 device detected and not connected
         if not self.device or not self.device.is_connected:
             if not self._try_auto_connect():
-                self.battery_capacity_panel._update_ui_stopped()
+                # After the panel's own _update_ui_running(), which follows this signal
+                QTimer.singleShot(0, self.battery_capacity_panel._update_ui_stopped)
                 return
+        if not self._confirm_temp_probe():
+            QTimer.singleShot(0, self.battery_capacity_panel._update_ui_stopped)
+            return
 
         # Turn off load first to ensure known starting state
         if self.device and self.device.is_connected:
@@ -2304,18 +2697,21 @@ class MainWindow(QMainWindow):
                 self._start_delay_timer.timeout.connect(self._on_start_delay_tick)
                 self._start_delay_timer.start(1000)
                 self.statusbar.showMessage(
-                    f"Test started: {mode_names[discharge_type]} {mode_str}, cutoff {voltage_cutoff}V "
-                    f"(load on in {start_delay}s)"
+                    f"Test started: {self._setpoint_text(mode_names[discharge_type], mode_str)}, "
+                    f"{self._cutoff_text(voltage_cutoff)} (load on in {start_delay}s)"
                 )
             else:
                 # No delay — turn on load immediately
+                if not self._capacity_cutoff_still_safe():
+                    return
                 if self.device and self.device.is_connected:
                     self.device.turn_on()
                     self.control_panel.power_switch.setChecked(True)
                 import time as _time
                 self._logging_started_at = _time.time()
                 self.statusbar.showMessage(
-                    f"Test started: {mode_names[discharge_type]} {mode_str}, cutoff {voltage_cutoff}V"
+                    f"Test started: {self._setpoint_text(mode_names[discharge_type], mode_str)}, "
+                    f"{self._cutoff_text(voltage_cutoff)}"
                 )
 
             # Send "started" notification
@@ -2335,6 +2731,8 @@ class MainWindow(QMainWindow):
             self._start_delay_timer.stop()
             self._start_delay_timer.deleteLater()
             self._start_delay_timer = None
+            if not self._capacity_cutoff_still_safe():
+                return
             if self.device and self.device.is_connected:
                 self.device.turn_on()
                 self.control_panel.power_switch.setChecked(True)
@@ -2429,6 +2827,9 @@ class MainWindow(QMainWindow):
                 return
             # Auto-connect succeeded, update device reference on panel
             self.battery_load_panel.set_device_and_plot(self.device, self.plot_panel)
+        if not self._confirm_temp_probe():
+            self.battery_load_panel._finish_test("Cancelled")
+            return
 
         # Turn off load first to ensure known starting state
         self.device.turn_off()
@@ -2482,6 +2883,8 @@ class MainWindow(QMainWindow):
 
         # Signal panel to proceed with device configuration
         self.battery_load_panel.continue_after_init()
+        if not self.battery_load_panel._test_running:
+            return  # Not started (device rejected a setting, test not safe): the panel reported why
 
         self.statusbar.showMessage("Battery Load test started")
 
@@ -2491,6 +2894,99 @@ class MainWindow(QMainWindow):
             f"Battery Load test on {bat_name} started at {now_str}",
             event="started",
         )
+
+    def _update_battery_load_summary(self) -> None:
+        """Fit the logged readings and update the Battery Load Test Summary."""
+        # Calculate resistance before saving/displaying
+        resistance_ohm = None
+        r_squared = None
+        if len(self._accumulated_readings) >= 2:
+            try:
+                import numpy as np
+                # Extract current and voltage data
+                currents = [r.current_a for r in self._accumulated_readings]
+                voltages = [r.voltage_v for r in self._accumulated_readings]
+
+                # Filter out zero current readings
+                valid_points = [(c, v) for c, v in zip(currents, voltages) if c > 0]
+
+                if len(valid_points) >= 2:
+                    currents_filtered = [c for c, v in valid_points]
+                    voltages_filtered = [v for c, v in valid_points]
+
+                    # Linear fit: voltage = intercept + slope * current
+                    coeffs = np.polyfit(currents_filtered, voltages_filtered, 1)
+                    slope = coeffs[0]
+                    resistance_ohm = -slope  # Internal resistance is -slope
+
+                    # Calculate R-squared
+                    voltages_pred = np.polyval(coeffs, currents_filtered)
+                    ss_res = np.sum((np.array(voltages_filtered) - voltages_pred) ** 2)
+                    ss_tot = np.sum((np.array(voltages_filtered) - np.mean(voltages_filtered)) ** 2)
+                    r_squared = 1 - (ss_res / ss_tot) if ss_tot > 0 else 0
+            except Exception as e:
+                print(f"Warning: Could not calculate battery resistance: {e}")
+
+        # Get test parameters
+        test_config = self.battery_load_panel.get_test_config()
+        runtime_s = active_seconds(self._accumulated_readings)
+
+        # Update summary table
+        self.battery_load_panel.update_test_summary(
+            runtime_s=runtime_s,
+            load_type=test_config["load_type"],
+            min_val=test_config["min"],
+            max_val=test_config["max"],
+            resistance_ohm=resistance_ohm,
+            r_squared=r_squared,
+            max_voltage_v=max((r.voltage_v for r in self._accumulated_readings if r.voltage_v), default=None),
+            completed=self.battery_load_panel.last_test_completed,
+            max_current_a=max((r.current_a for r in self._accumulated_readings), default=None),
+            levels=current_levels(r.current_a for r in self._accumulated_readings),
+            steps=step_resistances((r.current_a, r.voltage_v) for r in self._accumulated_readings),
+            pulse_result=self.battery_load_panel.last_pulse_result,
+            battery_temp_c=battery_temperature(r.ext_temp_c for r in self._accumulated_readings
+                                               if (r.current_a or 0) > 0.01),
+            samples=[(r.current_a, r.voltage_v) for r in self._accumulated_readings],
+        )
+
+    def _capacity_cutoff_still_safe(self) -> bool:
+        """Check the capacity test cutoff (and CR current) again with the live voltage, just before load-on.
+
+        At Start the device may not have been connected, so a mistyped Rated
+        Voltage could not be caught then. Stops the test if the cutoff is unsafe.
+        """
+        info = self.battery_capacity_panel.battery_info_widget.get_battery_info()
+        live = self._live_battery_voltage()
+        warning = check_cutoff(self.battery_capacity_panel.cutoff_spin.value(), info.get("technology", ""),
+                               info.get("rated_voltage") or 0, live)
+        message = warning.message if warning else None
+        # Constant resistance: the current depends on the real voltage, known only now
+        panel = self.battery_capacity_panel
+        if message is None and panel.type_combo.currentIndex() == 1 and not getattr(panel, "_ble_mode", False):
+            current = estimated_cr_current(panel.value_spin.value(), live)
+            c_warning = check_c_rate(current, capacity_for_limits(info), MAX_C_RATE_DISCHARGE,
+                                     info.get("max_discharge_a")) if current else None
+            if c_warning:
+                message = c_warning.message + f"\n\n(Constant resistance at the measured {live:.2f} V.)"
+        if message is None:
+            return True
+        self.battery_capacity_panel._update_ui_stopped()
+        if self._test_logging:
+            self._stop_test_logging()
+        self._enable_controls_after_test()
+        QMessageBox.critical(self, "Test Not Safe",
+                             message + "\n\nThe test was stopped before the load was switched on.")
+        return False
+
+    def _live_battery_voltage(self) -> Optional[float]:
+        """Latest measured battery voltage, or None when not connected or the reading is stale."""
+        if self.device is None or not self.device.is_connected:
+            return None
+        if time.time() - getattr(self, "_last_status_at", 0.0) > LIVE_VOLTAGE_MAX_AGE_S:
+            return None  # Old reading (e.g. from before the battery was swapped)
+        status = self.device.last_status
+        return status.voltage_v if status else None
 
     @Slot()
     def _on_battery_load_stop(self) -> None:
@@ -2505,49 +3001,7 @@ class MainWindow(QMainWindow):
 
         # Stop logging and save data if auto-save is enabled
         if self._test_logging or self._current_session:
-            # Calculate resistance before saving/displaying
-            resistance_ohm = None
-            r_squared = None
-            if len(self._accumulated_readings) >= 2:
-                try:
-                    import numpy as np
-                    # Extract current and voltage data
-                    currents = [r.current_a for r in self._accumulated_readings]
-                    voltages = [r.voltage_v for r in self._accumulated_readings]
-
-                    # Filter out zero current readings
-                    valid_points = [(c, v) for c, v in zip(currents, voltages) if c > 0]
-
-                    if len(valid_points) >= 2:
-                        currents_filtered = [c for c, v in valid_points]
-                        voltages_filtered = [v for c, v in valid_points]
-
-                        # Linear fit: voltage = intercept + slope * current
-                        coeffs = np.polyfit(currents_filtered, voltages_filtered, 1)
-                        slope = coeffs[0]
-                        resistance_ohm = -slope  # Internal resistance is -slope
-
-                        # Calculate R-squared
-                        voltages_pred = np.polyval(coeffs, currents_filtered)
-                        ss_res = np.sum((np.array(voltages_filtered) - voltages_pred) ** 2)
-                        ss_tot = np.sum((np.array(voltages_filtered) - np.mean(voltages_filtered)) ** 2)
-                        r_squared = 1 - (ss_res / ss_tot) if ss_tot > 0 else 0
-                except Exception as e:
-                    print(f"Warning: Could not calculate battery resistance: {e}")
-
-            # Get test parameters
-            test_config = self.battery_load_panel.get_test_config()
-            runtime_s = int(self._accumulated_readings[-1].runtime_s) if self._accumulated_readings else 0
-
-            # Update summary table
-            self.battery_load_panel.update_test_summary(
-                runtime_s=runtime_s,
-                load_type=test_config["load_type"],
-                min_val=test_config["min"],
-                max_val=test_config["max"],
-                resistance_ohm=resistance_ohm,
-                r_squared=r_squared
-            )
+            self._update_battery_load_summary()
 
             # Save test data to JSON if auto-save is enabled
             if self.battery_load_panel.autosave_checkbox.isChecked():
@@ -2612,9 +3066,15 @@ class MainWindow(QMainWindow):
             if not filename:
                 filename = self.battery_load_panel.generate_test_filename()
 
+        completed = self.battery_load_panel.last_test_completed
+        summary_extra = {} if completed is None else {"completed": completed}
+        pulse_result = self.battery_load_panel.pulse_result_for_saving()
+        if test_config.get("load_type") == "Pulse" and pulse_result is not None:
+            summary_extra["pulse_result"] = pulse_result
         result = self._write_test_json(filename, test_config, battery_info,
                                        list(self._accumulated_readings),
-                                       test_panel_type="battery_load")
+                                       test_panel_type="battery_load",
+                                       summary_extra=summary_extra or None)
         if result is None:
             self.statusbar.showMessage("Failed to save test data")
         return result
@@ -2627,6 +3087,9 @@ class MainWindow(QMainWindow):
             if not self._try_auto_connect():
                 self.charger_panel._finish_test("Connection Failed")
                 return
+        if not self._confirm_temp_probe():
+            self.charger_panel._finish_test("Cancelled")
+            return
 
         # Turn off load first to ensure known starting state
         self.device.turn_off()
@@ -2727,7 +3190,7 @@ class MainWindow(QMainWindow):
 
         # Get test parameters and update summary table
         test_config = self.charger_panel.get_test_config()
-        runtime_s = int(self._accumulated_readings[-1].runtime_s) if self._accumulated_readings else 0
+        runtime_s = active_seconds(self._accumulated_readings)
 
         self.charger_panel.update_test_summary(
             runtime_s=runtime_s,
@@ -2819,6 +3282,9 @@ class MainWindow(QMainWindow):
             if not self._try_auto_connect():
                 self.battery_charger_panel._abort_test("Connection Failed")
                 return
+        if not self._confirm_temp_probe():
+            self.battery_charger_panel._abort_test("Cancelled")
+            return
 
         # Turn off load first to ensure known starting state
         self.device.turn_off()
@@ -2927,7 +3393,7 @@ class MainWindow(QMainWindow):
             charger_name = self.battery_charger_panel.charger_name_edit.text().strip() or "Device"
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
             num_readings = len(self._accumulated_readings)
-            runtime_s = int(self._accumulated_readings[-1].runtime_s) if self._accumulated_readings else 0
+            runtime_s = active_seconds(self._accumulated_readings)
             h, m, s = runtime_s // 3600, (runtime_s % 3600) // 60, runtime_s % 60
             msg = (
                 f"Battery Charger test on {charger_name} ended at {now_str}\n"
@@ -3133,9 +3599,12 @@ class MainWindow(QMainWindow):
         # Auto-connect if DL24 device detected and not connected
         if not self.device or not self.device.is_connected:
             if not self._try_auto_connect():
-                # Reset panel to stopped state since it already called _update_ui_running
-                self.power_bank_panel._update_ui_stopped()
+                # Reset panel to stopped state, after its _update_ui_running() that follows this signal
+                QTimer.singleShot(0, self.power_bank_panel._update_ui_stopped)
                 return
+        if not self._confirm_temp_probe():
+            QTimer.singleShot(0, self.power_bank_panel._update_ui_stopped)
+            return
 
         # Turn off load first to ensure known starting state
         self.device.turn_off()
@@ -3179,14 +3648,13 @@ class MainWindow(QMainWindow):
         self.device.set_voltage_cutoff(voltage_cutoff)
         self.control_panel.cutoff_spin.setValue(voltage_cutoff)
 
-        # Set discharge time on device if duration specified
-        if duration_s > 0:
-            hours = duration_s // 3600
-            minutes = (duration_s % 3600) // 60
-            self.control_panel.discharge_hours_spin.setValue(hours)
-            self.control_panel.discharge_mins_spin.setValue(minutes)
-            if hasattr(self.device, 'set_discharge_time'):
-                self.device.set_discharge_time(hours, minutes)
+        # Always send discharge time (0h 0m clears a limit left over from an earlier test)
+        hours = duration_s // 3600 if duration_s > 0 else 0
+        minutes = (duration_s % 3600) // 60 if duration_s > 0 else 0
+        self.control_panel.discharge_hours_spin.setValue(hours)
+        self.control_panel.discharge_mins_spin.setValue(minutes)
+        if hasattr(self.device, 'set_discharge_time'):
+            self.device.set_discharge_time(hours, minutes)
 
         # Configure plot for time vs voltage
         self.plot_panel.x_axis_combo.setCurrentText("Time")
@@ -3218,11 +3686,12 @@ class MainWindow(QMainWindow):
                 self._pb_start_delay_timer.timeout.connect(self._on_pb_start_delay_tick)
                 self._pb_start_delay_timer.start(1000)
                 self.statusbar.showMessage(
-                    f"Power Bank Capacity test: {load_type} {value_str} — starting in {start_delay} seconds"
+                    f"Power Bank Capacity test: {self._setpoint_text(load_type, value_str)} — "
+                    f"starting in {start_delay} seconds"
                 )
             else:
                 self.statusbar.showMessage(
-                    f"Power Bank Capacity test started: {load_type} {value_str}"
+                    f"Power Bank Capacity test started: {self._setpoint_text(load_type, value_str)}"
                 )
 
             # Send "started" notification
@@ -3428,6 +3897,83 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "Export Error", f"Failed to export CSV: {e}")
 
+    def _connect_ble_responsive(self, address: str) -> None:
+        """Run BLEDevice.connect() in a worker thread while the GUI keeps running.
+
+        Callers (Connect button, auto-connect on test start) still get a synchronous
+        result; a nested event loop processes GUI events until the connect finishes.
+        """
+        import threading
+        from PySide6.QtWidgets import QApplication
+
+        result = {}
+        done = threading.Event()
+
+        def worker():
+            try:
+                self.device.connect(address)
+            except Exception as e:  # re-raised on the GUI thread
+                result["error"] = e
+            finally:
+                done.set()
+
+        self.control_panel.connect_btn.setEnabled(False)
+        self.statusbar.showMessage("Connecting via Bluetooth...")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        loop = QEventLoop()
+        timer = QTimer()
+        timer.timeout.connect(lambda: done.is_set() and loop.quit())
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+            timer.start(50)
+            loop.exec()
+        finally:
+            timer.stop()
+            QApplication.restoreOverrideCursor()
+            self.control_panel.connect_btn.setEnabled(True)
+        if "error" in result:
+            raise result["error"]
+
+    def _is_ble(self) -> bool:
+        return isinstance(self.device, BLEDevice)
+
+    @staticmethod
+    def _ble_test_config(test_config: dict, readings: list) -> dict:
+        """Describe a Bluetooth test honestly in the saved config.
+
+        The setpoint cannot be set or read over Bluetooth, so the hidden panel
+        value is replaced by the measured average current while the load was on.
+        """
+        cfg = dict(test_config)
+        currents = [r.current_a for r in readings if getattr(r, "current_a", 0) > 0.005]
+        avg_current = round(sum(currents) / len(currents), 3) if currents else 0.0
+        for key in ("discharge_type", "load_type"):
+            if key in cfg:
+                cfg[key] = "Current"
+        for key in ("discharge_type_index", "load_type_index"):
+            if key in cfg:
+                cfg[key] = 0
+        cfg["value"] = avg_current
+        if "value_unit" in cfg:
+            cfg["value_unit"] = "A"
+        cfg["connection"] = "bluetooth"
+        cfg["setpoint_source"] = "device (not settable over Bluetooth); value = measured average current"
+        cfg["cutoff_source"] = "software (app, 0.1 V resolution)"
+        return cfg
+
+    def _setpoint_text(self, mode_name: str, value_str: str) -> str:
+        """Describe the load setpoint for status messages.
+
+        Over Bluetooth the setpoint cannot be set, so the test runs at whatever
+        is configured on the device; do not echo the (hidden) panel value.
+        """
+        if self._is_ble():
+            return "setpoint from device"
+        return f"{mode_name} {value_str}"
+
+    def _cutoff_text(self, voltage_cutoff: float) -> str:
+        return f"{'SW cutoff' if self._is_ble() else 'cutoff'} {voltage_cutoff}V"
+
     @Slot(int, float, float, int)
     def _on_apply_settings(self, discharge_type: int, value: float, voltage_cutoff: float, duration_s: int) -> None:
         """Apply test configuration settings to the device without starting a test.
@@ -3478,7 +4024,7 @@ class MainWindow(QMainWindow):
             self.control_panel.discharge_mins_spin.setValue(minutes)
             if hasattr(self.device, 'set_discharge_time'):
                 self.device.set_discharge_time(hours, minutes)
-            time_str = f", time limit {hours}h {minutes}m"
+            time_str = f", {'SW ' if self._is_ble() else ''}time limit {hours}h {minutes}m"
         else:
             self.control_panel.discharge_hours_spin.setValue(0)
             self.control_panel.discharge_mins_spin.setValue(0)
@@ -3486,7 +4032,9 @@ class MainWindow(QMainWindow):
                 self.device.set_discharge_time(0, 0)
             time_str = ""
 
-        self.statusbar.showMessage(f"Applied: {mode_names[discharge_type]} {mode_str}, cutoff {voltage_cutoff}V{time_str}")
+        self.statusbar.showMessage(
+            f"Applied: {self._setpoint_text(mode_names[discharge_type], mode_str)}, "
+            f"{self._cutoff_text(voltage_cutoff)}{time_str}")
 
     def _on_device_status(self, status: DeviceStatus) -> None:
         """Handle device status update (called from device thread).
@@ -3494,6 +4042,14 @@ class MainWindow(QMainWindow):
         IMPORTANT: This runs in a background thread - only emit signals here,
         do NOT access GUI elements or perform database operations directly.
         """
+        self._last_status_at = time.time()  # Freshness of device.last_status (_live_battery_voltage)
+        # Reception time in the device thread: the GUI may process the status later (pulse test).
+        # USB HID already stamps it when the measurement (COUNTERS) arrives.
+        try:
+            if getattr(status, "received_at", None) is None:
+                status.received_at = time.monotonic()
+        except AttributeError:
+            pass
         # Skip if still processing previous update (prevents signal queue buildup)
         if self._processing_status:
             return
@@ -3708,6 +4264,25 @@ class MainWindow(QMainWindow):
             "Click Connect to try again manually."
         )
 
+    @Slot(bool)
+    def _on_ble_link_changed(self, connected: bool) -> None:
+        """Bluetooth link dropped or came back (BLEDevice reconnects on its own)."""
+        if connected:
+            self.statusbar.showMessage("Bluetooth reconnected - software cutoff/time limit active again")
+            # Same channel as the "connection lost" notice, so whoever got that one gets this too
+            self._send_notification("Load Test Bench", "Bluetooth connection restored.", event="aborted")
+            return
+        test_running = self._test_logging
+        msg = ("Bluetooth connection lost. The load may still be ON and the software "
+               "cutoff/time limit is NOT active until the app reconnects (retrying every few seconds). "
+               "Only the cutoff set on the device itself protects the battery now.")
+        self.statusbar.showMessage("Bluetooth connection lost - reconnecting... (load may still be ON)")
+        self._send_notification("Load Test Bench", msg, event="aborted")
+        if test_running:
+            box = QMessageBox(QMessageBox.Warning, "Bluetooth connection lost", msg, QMessageBox.Ok, self)
+            box.setModal(False)
+            box.show()
+
     @Slot(str)
     def _show_error_message(self, message: str) -> None:
         """Show error message in status bar (runs on main thread)."""
@@ -3750,10 +4325,16 @@ class MainWindow(QMainWindow):
         # Show "Communication established" on first successful response after connect
         if self._awaiting_first_status:
             self._awaiting_first_status = False
-            conn_type_str = "USB HID" if isinstance(self.device, USBHIDDevice) else "Serial"
-            self.statusbar.showMessage(
-                f"Communication established ({conn_type_str}) — {status.voltage_v:.2f}V"
-            )
+            if isinstance(self.device, BLEDevice):
+                self.statusbar.showMessage(
+                    f"Communication established (Bluetooth LE) — {status.voltage_v:.1f}V; "
+                    "set current/mode on the device, cutoff/time limit enforced by the app"
+                )
+            else:
+                conn_type_str = "USB HID" if isinstance(self.device, USBHIDDevice) else "Serial"
+                self.statusbar.showMessage(
+                    f"Communication established ({conn_type_str}) — {status.voltage_v:.2f}V"
+                )
 
         # Log data first (before UI update) if enabled
         if self._logging_active and self._current_session:
@@ -3833,6 +4414,9 @@ class MainWindow(QMainWindow):
         # Update test progress bar in automation panel
         if self._test_logging:
             elapsed = self.plot_panel.get_elapsed_time()
+            if (status.load_on and getattr(status, "measurement_valid", True)
+                    and (status.current_a or 0) > 0.01):  # Same readings as loaded_temperature
+                self.battery_capacity_panel.add_battery_temperature(getattr(status, "ext_temp_c", None))
             self.battery_capacity_panel.update_test_progress(elapsed, status.capacity_mah,
                                                       status.voltage_v, status.energy_wh)
             self.power_bank_panel.update_test_progress(elapsed, status.capacity_mah,
@@ -3842,10 +4426,19 @@ class MainWindow(QMainWindow):
         self.control_panel.pulse_comm_indicator()
 
         self.status_panel.update_status(status)
+        self.battery_load_panel.update_status(status)
+        self._check_ext_temp_cutoff(status)
+        if self._monitor_running and getattr(status, "measurement_valid", True):
+            self._check_monitor_load_off(status)
+            for monitor_event, values in self.monitor_panel.update_status(status):
+                self._on_monitor_event(monitor_event, values)
 
         # Poll load state during test — abort test if load is off
-        # This only applies to automated tests, not manual logging
-        if self._test_logging and self._current_session:
+        # This only applies to automated tests, not manual logging. Only real measurements
+        # count: a status without a COUNTERS reply carries a placeholder load_on=False.
+        # Monitor runs with the load off on purpose
+        if (self._test_logging and self._current_session and getattr(status, "measurement_valid", True)
+                and not self._monitor_running):
             import time as _time
             if status.load_on:
                 self._load_off_count = 0  # Reset counter when load is on
@@ -3881,12 +4474,19 @@ class MainWindow(QMainWindow):
 
                     # Stop battery load test if running
                     if bl_was_running:
+                        # Pulse test: tripped (on the temperature cutoff, if that switched the load off)
+                        self.battery_load_panel.record_load_off(
+                            TEMPERATURE if getattr(self, "_temp_cutoff_tripped", False) else None)
                         self.battery_load_panel._test_timer.stop()
                         self.battery_load_panel.start_btn.setText("Start")
                         self.battery_load_panel.start_btn.setEnabled(True)
                         self.battery_load_panel.status_label.setText("Test Aborted (Load Off)")
                         self.battery_load_panel.progress_bar.setValue(100)
                         self.battery_load_panel._test_running = False
+                        # Not a complete sweep (e.g. the device's own cutoff): no rating,
+                        # but show the fit of the partial sweep like a normal stop does
+                        self.battery_load_panel.last_test_completed = False
+                        self._update_battery_load_summary()
 
                     # Stop charger load test if running
                     if cl_was_running:
@@ -3913,20 +4513,24 @@ class MainWindow(QMainWindow):
 
                     # Save test data if auto-save is enabled
                     saved_path = None
-                    if pb_was_running and self.power_bank_panel.autosave_checkbox.isChecked():
-                        saved_path = self._save_power_bank_json()
-                        if saved_path:
-                            self.history_panel.refresh()
+                    if pb_was_running:
+                        if self.power_bank_panel.autosave_checkbox.isChecked():
+                            saved_path = self._save_power_bank_json()
+                            if saved_path:
+                                self.history_panel.refresh()
+                    elif bl_was_running:
+                        # Save with the panel that ran the test, not the first one with autosave
+                        if self.battery_load_panel.autosave_checkbox.isChecked():
+                            saved_path = self._save_battery_load_json()
+                            if saved_path:
+                                self.history_panel.refresh()
+                    elif cl_was_running:
+                        if self.charger_panel.autosave_checkbox.isChecked():
+                            saved_path = self._save_charger_json()
+                            if saved_path:
+                                self.history_panel.refresh()
                     elif self.battery_capacity_panel.autosave_checkbox.isChecked():
                         saved_path = self._save_test_json()
-                    elif self.battery_load_panel.autosave_checkbox.isChecked():
-                        saved_path = self._save_battery_load_json()
-                        if saved_path:
-                            self.history_panel.refresh()
-                    elif self.charger_panel.autosave_checkbox.isChecked():
-                        saved_path = self._save_charger_json()
-                        if saved_path:
-                            self.history_panel.refresh()
 
                     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -4163,6 +4767,15 @@ class MainWindow(QMainWindow):
         else:
             self.debug_window.log_error("Not connected to device")
 
+    def _cancel_start_delays(self) -> None:
+        """Stop every pending test start countdown (each would configure the device and switch the load on)."""
+        for name in ("_start_delay_timer", "_pb_start_delay_timer", "_bl_start_delay_timer",
+                     "_cl_start_delay_timer", "_bc_start_delay_timer"):
+            timer = getattr(self, name, None)
+            if timer is not None:
+                timer.stop()
+                setattr(self, name, None)
+
     def closeEvent(self, event: QCloseEvent) -> None:
         """Handle window close."""
         if self.test_runner and self.test_runner.is_running:
@@ -4176,6 +4789,40 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self.test_runner.stop()
+
+        # Sweep and pulse tests run on panel timers, outside the test runner: stop them and
+        # switch the load off before the device is disconnected (a pulse may be on right now)
+        sweep_panels = [p for p in (self.battery_load_panel, self.charger_panel, self.battery_charger_panel)
+                        if getattr(p, "_test_running", False)]
+        if sweep_panels:
+            reply = QMessageBox.question(
+                self, "Test Running", "A test is currently running. Stop it and quit?",
+                QMessageBox.Yes | QMessageBox.No)
+            if reply == QMessageBox.No:
+                event.ignore()
+                return
+
+        # Quitting: no start countdown may switch the load on any more (dialogs below run the
+        # event loop, in which a pending countdown would otherwise fire)
+        self._cancel_start_delays()
+
+        if self._monitor_running:
+            self._on_monitor_stop()  # Save the run (the load is off anyway)
+
+        if sweep_panels:
+            off = self.battery_load_panel.stop_for_shutdown()
+            for panel in (self.charger_panel, self.battery_charger_panel):
+                if getattr(panel, "_test_running", False):
+                    panel._test_timer.stop()
+                    panel._test_running = False
+            if self.device and self.device.is_connected:
+                try:
+                    off = self.device.turn_off() is not False  # The final attempt decides
+                except Exception:
+                    off = False
+            if not off:
+                QMessageBox.critical(self, "Load Still On",
+                                     "The load could NOT be switched off. Switch it off on the DL24P now.")
 
         # Save automation panel state before closing
         self._save_automation_panel_state()
