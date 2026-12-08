@@ -42,19 +42,11 @@
 
 ## Known Issues
 
-### Bluetooth Communication Not Working
-- **Issue**: DL24P connects via Bluetooth SPP but doesn't respond to commands
-- **Tested protocols**:
-  - Atorch protocol (`FF 55 ...`) - commands sent, no response
-  - PX100 protocol (`B1 B2 ...`) - queries sent, no response
-- **Port detected**: `/dev/cu.DL24_SPP` (macOS Bluetooth SPP)
-- **Possible causes**:
-  - Device may use proprietary protocol for Bluetooth (official app only)
-  - Bluetooth module may need unknown initialization sequence
-  - May only support one-way communication (app -> device)
-- **Current state**: USB HID works perfectly; Bluetooth disabled in UI
-- **Workaround**: Use USB HID connection (primary supported method)
-- **Next step**: Capture Bluetooth traffic from official iOS app using Apple's PacketLogger to reverse-engineer the protocol
+### Bluetooth Is Limited by the Firmware
+- **Resolved protocol**: reverse-engineered from the official E-test Android app and BLE sniffing; implemented as `BLEDevice` (Bluetooth LE radio button in the GUI).
+- **Works**: low-resolution voltage/current/capacity/temperature readings, load on/off (OK button emulation), counter reset, voltage cutoff and time limit enforced in software by the app. Battery Capacity and Power Bank tests run at the current set on the device.
+- **Not possible over Bluetooth**: reading or setting current, mode, the device's own cutoff and time limit; high-resolution readings; sweep tests (Battery Load, Charger, Battery Charger). Use USB HID for those.
+- The old SPP attempt sent queries without listening for the pushed `FF 55 01 02` reports; SPP carries the same data as BLE.
 
 ### Display Precision vs USB Protocol Precision
 - **Issue**: Device screen shows more precision than USB protocol transmits
