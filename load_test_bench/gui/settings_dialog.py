@@ -24,12 +24,27 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QFileDialog,
 )
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
 from ..config import get_data_dir, set_data_dir, get_default_data_dir
 from ..alerts.notifier import Notifier
 from ..alerts.conditions import VoltageAlert, TemperatureAlert
+from ..automation.temp_cutoff import DEFAULT_LIMIT_C, MAX_LIMIT_C, MIN_LIMIT_C
+from ..automation import event_command
+from ..protocol.ble_device import BLEDevice
 from ..data.database import Database
+
+
+class _CommandResult(QObject):
+    """Carries the event command test result from its worker thread to the dialog."""
+
+    finished = Signal(object, str)
+
+    def emit_safely(self, code, output: str) -> None:
+        try:
+            self.finished.emit(code, output)
+        except RuntimeError:
+            pass  # The dialog was closed meanwhile
 
 
 class SettingsDialog(QDialog):
@@ -220,6 +235,46 @@ class SettingsDialog(QDialog):
         timing_layout.addRow("Start Delay", self.start_delay_spin)
 
         testing_layout.addWidget(timing_group)
+
+        safety_group = QGroupBox("Safety")
+        safety_layout = QFormLayout(safety_group)
+        self.temp_cutoff_check = QCheckBox("Switch the load off at")
+        self.temp_cutoff_check.setToolTip(
+            "Software cutoff from the DL24P's external temperature probe (taped to the battery).\n"
+            "The DL24P itself only protects its own heatsink. Works only while the app runs\n"
+            "and is connected. Without a probe the DL24P reports about 47.5 °C; such readings\n"
+            "never trip the cutoff, and a test start warns that the probe seems disconnected.")
+        self.temp_cutoff_spin = QSpinBox()
+        self.temp_cutoff_spin.setRange(MIN_LIMIT_C, MAX_LIMIT_C)
+        self.temp_cutoff_spin.setValue(DEFAULT_LIMIT_C)
+        self.temp_cutoff_spin.setSuffix(" °C")
+        self.temp_cutoff_spin.setToolTip("Li-ion/LiPo cells are typically rated for discharge up to 60 °C")
+        self.temp_cutoff_check.toggled.connect(self.temp_cutoff_spin.setEnabled)
+        cutoff_row = QHBoxLayout()
+        cutoff_row.addWidget(self.temp_cutoff_check)
+        cutoff_row.addWidget(self.temp_cutoff_spin)
+        cutoff_row.addStretch()
+        safety_layout.addRow("Ext. temperature", cutoff_row)
+        self.event_command_edit = QLineEdit()
+        self.event_command_edit.setPlaceholderText("e.g. /home/me/bin/charger-off.sh")
+        self.event_command_edit.setToolTip(
+            "Runs on the temperature cutoff of a test and on Monitor events, e.g. to switch off\n"
+            "a smart plug with the charger (the DL24P cannot interrupt an external charger).\n"
+            "Runs without a shell; the event is passed in environment variables:\n"
+            "  ATORCH_EVENT      temp_cutoff, temp_limit, voltage_reached (test: the Test button)\n"
+            "  ATORCH_TEMP_C     probe temperature, ATORCH_LIMIT_C temperature limit\n"
+            "  ATORCH_VOLTAGE_V  voltage, ATORCH_LIMIT_V voltage limit\n"
+            f"Must finish within {event_command.COMMAND_TIMEOUT_S} s. Only works while the app runs.")
+        self.event_command_test_btn = QPushButton("Test")
+        self.event_command_test_btn.setToolTip("Run the command now with ATORCH_EVENT=test")
+        self.event_command_test_btn.clicked.connect(self._test_event_command)
+        self._command_result = _CommandResult(self)
+        self._command_result.finished.connect(self._on_event_command_tested)
+        command_row = QHBoxLayout()
+        command_row.addWidget(self.event_command_edit, 1)
+        command_row.addWidget(self.event_command_test_btn)
+        safety_layout.addRow("Event command", command_row)
+        testing_layout.addWidget(safety_group)
         testing_layout.addStretch()
         tabs.addTab(testing_tab, "Testing")
 
@@ -382,6 +437,10 @@ class SettingsDialog(QDialog):
 
         # Testing settings
         self.start_delay_spin.setValue(self._notification_settings.get("start_delay", 3))
+        self.temp_cutoff_check.setChecked(self._notification_settings.get("ext_temp_cutoff_enabled", False))
+        self.temp_cutoff_spin.setValue(int(self._notification_settings.get("ext_temp_cutoff_c", DEFAULT_LIMIT_C)))
+        self.temp_cutoff_spin.setEnabled(self.temp_cutoff_check.isChecked())
+        self.event_command_edit.setText(self._notification_settings.get("event_command", ""))
 
         # Apply initial enabled state
         self._update_ntfy_enabled(self.ntfy_enabled_check.isChecked())
@@ -433,7 +492,33 @@ class SettingsDialog(QDialog):
             "notify_test_ended": self.notify_ended_check.isChecked(),
             "notify_test_aborted": self.notify_aborted_check.isChecked(),
             "start_delay": self.start_delay_spin.value(),
+            "ext_temp_cutoff_enabled": self.temp_cutoff_check.isChecked(),
+            "ext_temp_cutoff_c": self.temp_cutoff_spin.value(),
+            "event_command": self.event_command_edit.text().strip(),
         }
+
+    def _test_event_command(self) -> None:
+        """Run the event command now in the background (device statuses keep being processed)."""
+        command = self.event_command_edit.text().strip()
+        try:
+            event_command.run_command_async(
+                command, event_command.TEST, timeout=15,
+                on_done=lambda code, output: self._command_result.emit_safely(code, output))
+        except (ValueError, OSError) as e:
+            QMessageBox.warning(self, "Event Command", f"The command could not be started:\n{e}")
+            return
+        self.event_command_test_btn.setEnabled(False)
+        self.event_command_test_btn.setText("Running...")
+
+    def _on_event_command_tested(self, code, output: str) -> None:
+        self.event_command_test_btn.setEnabled(True)
+        self.event_command_test_btn.setText("Test")
+        result = "timed out (killed)" if code is None else f"exit code {code}"
+        text = f"The command finished: {result}." + (f"\n\nOutput:\n{output[-800:]}" if output else "")
+        if code == 0:
+            QMessageBox.information(self, "Event Command", text)
+        else:
+            QMessageBox.warning(self, "Event Command", text)
 
     def _update_events_visible(self, _=None) -> None:
         """Show/hide Events group based on whether any push service is enabled."""
@@ -735,6 +820,7 @@ class DeviceSettingsDialog(QDialog):
         display_layout.addLayout(timeout_layout)
 
         layout.addWidget(display_group)
+        self._display_group = display_group
 
         # Factory Reset group
         reset_group = QGroupBox("Factory Reset")
@@ -746,11 +832,29 @@ class DeviceSettingsDialog(QDialog):
         reset_layout.addWidget(self.restore_defaults_btn)
 
         layout.addWidget(reset_group)
+        self._reset_group = reset_group
+
+        if isinstance(self.device, BLEDevice):
+            self._adapt_for_bluetooth(layout)
 
         # Close button
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.close)
         layout.addWidget(close_btn)
+
+    def _adapt_for_bluetooth(self, layout) -> None:
+        """No device setting can be changed over Bluetooth.
+
+        The DL24P ignores the backlight command of the phone app (verified on
+        hardware), and brightness / factory reset exist only over USB HID.
+        """
+        self._display_group.setVisible(False)
+        self._reset_group.setVisible(False)
+        note = QLabel("Bluetooth: display settings and factory reset are only available "
+                      "over USB HID. Counters can be cleared with Clear in Live Readings.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #E0A030; font-style: italic;")
+        layout.insertWidget(layout.indexOf(self._reset_group), note)
 
     def _on_brightness_label_update(self, value: int) -> None:
         """Update brightness label while dragging."""

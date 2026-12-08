@@ -1,0 +1,8 @@
+# Toy-grade RC car driven in short bursts (approximate class values; your model may differ).
+# One segment per line: duration in seconds, current in A. Repeated until the cutoff.
+duration_s, current_a
+2, 3.5
+8, 1.0
+3, 3.0
+10, 1.0
+5, 0.2

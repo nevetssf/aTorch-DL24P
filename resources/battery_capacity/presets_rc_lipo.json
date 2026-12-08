@@ -1,0 +1,9 @@
+{
+  "2S 1300 mAh 25C": {"name": "2S 1300mAh 25C", "manufacturer": "", "oem_equivalent": "", "rated_voltage": 7.4, "nominal_capacity": 1300, "nominal_energy": 9.6, "technology": "LiPo", "max_discharge_a": 32.5},
+  "2S 2200 mAh 25C": {"name": "2S 2200mAh 25C", "manufacturer": "", "oem_equivalent": "", "rated_voltage": 7.4, "nominal_capacity": 2200, "nominal_energy": 16.3, "technology": "LiPo", "max_discharge_a": 55.0},
+  "3S 1300 mAh 25C": {"name": "3S 1300mAh 25C", "manufacturer": "", "oem_equivalent": "", "rated_voltage": 11.1, "nominal_capacity": 1300, "nominal_energy": 14.4, "technology": "LiPo", "max_discharge_a": 32.5},
+  "3S 2200 mAh 25C": {"name": "3S 2200mAh 25C", "manufacturer": "", "oem_equivalent": "", "rated_voltage": 11.1, "nominal_capacity": 2200, "nominal_energy": 24.4, "technology": "LiPo", "max_discharge_a": 55.0},
+  "3S 5000 mAh 50C": {"name": "3S 5000mAh 50C", "manufacturer": "", "oem_equivalent": "", "rated_voltage": 11.1, "nominal_capacity": 5000, "nominal_energy": 55.5, "technology": "LiPo", "max_discharge_a": 250.0},
+  "4S 1500 mAh 75C": {"name": "4S 1500mAh 75C", "manufacturer": "", "oem_equivalent": "", "rated_voltage": 14.8, "nominal_capacity": 1500, "nominal_energy": 22.2, "technology": "LiPo", "max_discharge_a": 112.5},
+  "4S 5000 mAh 50C": {"name": "4S 5000mAh 50C", "manufacturer": "", "oem_equivalent": "", "rated_voltage": 14.8, "nominal_capacity": 5000, "nominal_energy": 74.0, "technology": "LiPo", "max_discharge_a": 250.0}
+}

@@ -297,3 +297,30 @@ class TestModels:
         assert d["name"] == "Test Session"
         assert d["battery_name"] == "Test Battery"
         assert d["settings"]["current_a"] == 0.5
+
+
+def test_active_seconds():
+    from datetime import datetime, timedelta
+    from load_test_bench.data.models import active_seconds
+    t0 = datetime(2026, 12, 1, 10, 0, 0)
+
+    def r(s, current):
+        return {"timestamp": (t0 + timedelta(seconds=s)).isoformat(), "current_a": current}
+
+    # Load on 0-10 s, paused (no current) 11-39 s, on again 40-50 s (39->40 counts)
+    readings = [r(s, 0.5) for s in range(0, 11)] + [r(s, 0.0) for s in range(11, 40)] + \
+               [r(s, 0.5) for s in range(40, 51)]
+    assert active_seconds(readings) == 21
+    # Logging gap of 1 h while current flows is not counted
+    assert active_seconds([r(0, 1.0), r(1, 1.0), r(3601, 1.0)]) == 1
+    assert active_seconds([]) == 0
+
+
+def test_active_seconds_with_10s_logging():
+    from datetime import datetime, timedelta
+    from load_test_bench.data.models import active_seconds
+    t0 = datetime(2026, 12, 1, 10, 0, 0)
+    # 2 h capacity test logged about every 10.5 s
+    readings = [{"timestamp": (t0 + timedelta(seconds=10.5 * i)).isoformat(), "current_a": 0.5}
+                for i in range(687)]
+    assert 7180 <= active_seconds(readings) <= 7215
