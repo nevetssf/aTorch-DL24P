@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QProgressBar, QCheckBox, QLineEdit, QTableWidget, QTableWidgetItem, QHeaderView
 )
 from PySide6.QtCore import Signal, Slot, QTimer, Qt
+from .ble_mode import block_start_if_ble, set_sweep_panel_ble_mode
 
 
 class ChargerPanel(QWidget):
@@ -697,11 +698,15 @@ class ChargerPanel(QWidget):
         # Update UI based on connection status
         self.set_connected(device is not None)
 
+    def set_ble_mode(self, enabled: bool) -> None:
+        """Bluetooth cannot change the load setpoint, so this test is blocked."""
+        set_sweep_panel_ble_mode(self, enabled)
+
     def _on_start_abort_clicked(self):
         """Handle Start/Abort button click."""
         if self._test_running:
             self._abort_test()
-        else:
+        elif not block_start_if_ble(self):
             self._start_test()
 
     def _start_test(self):
@@ -746,7 +751,10 @@ class ChargerPanel(QWidget):
             return
 
         # Emit signal that test is starting (triggers logging in main window)
+        self._start_cancelled = False
         self.test_started.emit()
+        if self._start_cancelled:
+            return  # MainWindow did not start it (no connection, or the user cancelled)
 
         # Calculate actual number of steps (divisions + 1)
         self._total_steps = num_divisions + 1
@@ -871,6 +879,7 @@ class ChargerPanel(QWidget):
 
     def _finish_test(self, status: str = "Test Complete"):
         """Clean up when test completes."""
+        self._start_cancelled = True  # Also ends a start still in progress
         # Emit signal that test is stopping (triggers auto-save in main window)
         self.test_stopped.emit()
 
@@ -933,9 +942,9 @@ class ChargerPanel(QWidget):
 
     def set_connected(self, connected: bool):
         """Update UI based on connection status."""
-        # Start button always enabled (auto-connect handles connection)
-        # Only disable when test is running
-        self.start_btn.setEnabled(not self._test_running)
+        # Start button always enabled: auto-connect handles the connection, and
+        # while a test runs it is the Abort button
+        self.start_btn.setEnabled(True)
         if not connected:
             self.status_label.setText("Not Connected")
             self.status_label.setStyleSheet("color: red;")

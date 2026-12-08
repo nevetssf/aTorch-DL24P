@@ -1,0 +1,5 @@
+{
+  "LIR2025": {"name": "LIR2025", "manufacturer": "", "oem_equivalent": "", "rated_voltage": 3.6, "nominal_capacity": 30, "nominal_energy": 0.108, "technology": "Li-Ion", "max_discharge_a": 0.03, "dimensions_mm": {"length": 20.0, "width": 20.0, "thickness": 2.5}, "color": "Silver"},
+  "LIR2032": {"name": "LIR2032", "manufacturer": "", "oem_equivalent": "", "rated_voltage": 3.6, "nominal_capacity": 40, "nominal_energy": 0.144, "technology": "Li-Ion", "max_discharge_a": 0.04, "dimensions_mm": {"length": 20.0, "width": 20.0, "thickness": 3.2}, "color": "Silver"},
+  "LIR2450": {"name": "LIR2450", "manufacturer": "", "oem_equivalent": "", "rated_voltage": 3.6, "nominal_capacity": 120, "nominal_energy": 0.432, "technology": "Li-Ion", "max_discharge_a": 0.12, "dimensions_mm": {"length": 24.5, "width": 24.5, "thickness": 5.0}, "color": "Silver"}
+}
