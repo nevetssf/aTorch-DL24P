@@ -52,9 +52,10 @@ pytest -v
 
 ### Device Communication (`load_test_bench/protocol/`)
 
-Two device classes with identical APIs:
-- `Device` - Serial communication (Bluetooth, legacy)
+Device classes with identical APIs:
+- `Device` - Serial communication (legacy, unused)
 - `USBHIDDevice` - USB HID communication (primary, VID=0x0483, PID=0x5750)
+- `BLEDevice` (`ble_device.py`) - Bluetooth LE via `bleak` (limited, see "Protocol Differences" below)
 
 Both use a polling thread that queries the device every 500ms for:
 1. Counters (sub-cmd 0x05) - voltage, current, capacity, temperature, load state
@@ -94,7 +95,7 @@ When re-enabling controls after a test ends/aborts, only the input for the activ
 
 **Test panels** (one per test type, each a `QWidget` embedded in the bottom tabs — there is no single generic "AutomationPanel"):
 - `BatteryCapacityPanel` - Discharge tests (CC mode, voltage cutoff, time limit)
-- `BatteryLoadPanel` - Load curve characterization (current/power/resistance sweep)
+- `BatteryLoadPanel` - Load curve characterization (current/resistance sweep) and pulse test
 - `BatteryChargerPanel` - Charger output characterization
 - `ChargerPanel` - AC adapter / charger load testing
 - `PowerBankPanel` - Power bank capacity and efficiency testing
@@ -293,12 +294,36 @@ def _on_settings_changed(self):
 
 ## Preset Organization
 
-Default presets in `resources/battery_capacity/`:
-- `presets_camera.json` - Camera batteries (Canon, Leica, Lumix, Nikon, etc.)
-- `presets_household.json` - Household batteries (Eneloop NiMH, Imuto Li-Ion)
-- `presets_test.json` - Test configuration presets (CC, CP, CR modes)
+Default battery presets in `resources/battery_capacity/`, shown in Battery Info as a category combo plus a preset combo (`DEFAULT_PRESET_FILES` in `gui/battery_info_widget.py`; user presets form the "My batteries" category):
+- `presets_camera.json` - Camera: camera batteries (Canon, Leica, Lumix, Nikon, etc.)
+- `presets_cylindrical.json` - Cylindrical: 18650/21700/14500/16340/18350/26650 Li-ion and LiFePO4 cells
+- `presets_household.json` - AA/AAA/9V: Eneloop NiMH, Imuto 1.5 V Li-Ion, 9V NiMH
+- `presets_pouch.json` - LiPo pouch: sizes by code (e.g. 503450 = 5.0 x 34 x 50 mm), ordered by capacity
+- `presets_rc_lipo.json` - RC LiPo: 2S-4S packs, `max_discharge_a` = C rating x capacity
+- `presets_coin.json` - Coin: LIR2025/2032/2450
+- `presets_lead_acid.json` - Lead acid: 6 V/12 V SLA blocks
+- `presets_test.json` - Battery Capacity test presets (CC, CP, CR modes)
 
-Each battery preset includes `technology` field (Li-Ion, NiMH, LiPo, etc.)
+Battery Load test presets are in `resources/battery_load/presets_test.json` (current/resistance sweeps, "Quick Health" presets from 0.06 A to 5 A, each with at least 3 current levels for a rated fit, and the pulse presets).
+
+Battery preset fields: `name`, `manufacturer`, `oem_equivalent`, `rated_voltage`, `technology` (Li-Ion, LiPo, LiFePO4, NiMH, NiCd, Lead Acid), `nominal_capacity`, `nominal_energy`, optional `color` (wrap color, also tints the battery icon), `connector` (terminals/connector, e.g. JST-PH 2.0, XT60; free text), `dimensions_mm` (`length`/`width`/`thickness`; cylinders: width = thickness = diameter) `max_discharge_a` (datasheet maximum continuous current; the Battery Info field also accepts a C rating such as "15C" and converts it with the capacity) and `protected` (cell with a protection board: the rating allows 50 mΩ for it and, without `max_discharge_a`, the test current is limited to 3 A).
+
+## Safety Checks at Test Start
+
+Battery Load and Battery Capacity check the test against Battery Info before starting (`gui/cutoff_warning.py`):
+- Current: above `max_discharge_a`, or without it above 2C (load sweep) / 1C (capacity test), the test is not started (no override). CR tests use the estimated current V/R.
+- Cutoff: below the per-cell minimum for the pack (cell count from rated voltage or the live voltage) only the suggested cutoff or Cancel is offered.
+- Battery Load current sweeps: after the first step the resistance of battery + leads is estimated; if the highest step would drop below the cutoff, the test is stopped (`automation/resistance_probe.py`).
+
+The Battery Load summary rates the measured resistance per cell (`automation/resistance_rating.py`); the limits include leads and contacts (the DL24P measures 2-wire) and are raised for cells below 1000 mAh. An unreliable fit (R² < 0.98 or fewer than 3 current levels) gives "Inconclusive", unless every step measured against the open-circuit voltage before the load is above the "possibly bad" limit (`step_resistances`).
+
+The "Est." button next to the capacity gives a conservative capacity of a LiPo pouch cell from its dimensions (`estimate_pouch_capacity_mah` in `automation/plausibility.py`, about 70-85 % of a typical cell), for unreadable labels.
+
+Battery Load "Pulse" load type (`automation/pulse_test.py`): `min` = base current, `max` = pulse current, `num_steps` = number of pulses, `dwell_time` = interval between pulse starts, `pulse_width_ms` = pulse length (switched by `set_current` with a single-shot QTimer, so approximate). The DL24P is read once per second and averages, so the dip during a pulse is not measured; instead, 1.5 s after each pulse the panel checks that the battery still supplies the base current: ~0 V = the battery's protection board switched off, load off = the DL24P's cutoff. Result "Passed"/"Low margin"/"Tripped" in the Rating column, saved as `summary.pulse_result` together with the estimate from every reading (`estimate`, used by the summary instead of the possibly sparse log; `null` = no usable estimate, only files without the field are recomputed from the log). At start every device setting (mode, cutoff, initial value, load on) must be accepted, otherwise the test is not started (all Battery Load load types). Voltage and current are averaged over the same window, so the averaged readings still fit V = V0 - R*I: the summary shows that R and `estimate_pulse_voltage` estimates the voltage during a pulse (lowest base voltage - R * (pulse - base)); within 5 % of the cutoff gives "Low margin". The DL24P's own cutoff reacts to the averaged voltage and misses sub-second dips, so after each pulse the panel also fits R over every status of the test so far (MainWindow forwards each status via `BatteryLoadPanel.update_status()`, independent of the logging interval; the estimate needs at least one reading that shows part of a pulse) and stops the test as "Tripped" (`BELOW_CUTOFF`) when the estimate is below the cutoff; older saved tests that ran through show "Below cutoff". Pulse presets by model class (RC toy car, RC car driven in bursts (1-4 A x6) and with stuck wheels (1.5 s pulses, longer than the averaging, so the dip is measured), 1:18 brushed, 1:18 punch, tiny whoop, RX/servo pack) and "ESP32 WiFi (coarse)" use approximate class values; their `note` field is shown as the preset tooltip. The first pulse waits until the load draws the base current. If MainWindow's load-off detection stops the test first, it calls `record_load_off()`. Safety: pulse settings are fixed at Start (`_pulse_cfg`, Pulse Width locked); a pulse the device does not accept stops the test; a pulse only counts once a reading received after it confirms the battery (`DeviceStatus.received_at`, a `time.monotonic()` stamp taken under the device lock when the COUNTERS reply arrives (`USBHIDDevice._send_and_receive_timed`); a status without a complete COUNTERS reply (missing, too short for the load flag at offset 48, or another sub-command) has `measurement_valid = False` and is ignored by the pulse check and by MainWindow's load-off detection; when that detection stops a Pulse test, `record_load_off()` switches the load off so no pulse current stays on (other devices: set in the device thread by `MainWindow._on_device_status`), so a status queued in the GUI during the pulse does not count) (no reading within 5 s stops the test); if returning to the base current fails, the load is switched off before results are processed and the user is warned if that fails too. Steps of every Battery Load test follow the configuration checked at Start (`_pending_*`), and Load is disabled while a test runs; closing the window during a sweep or pulse test asks, cancels every start countdown (`_cancel_start_delays`), stops the panel timers and switches the load off before disconnecting (the warning depends on the final switch-off attempt). Loading a saved file restores its verdict (`restore_saved_result`), so Save writes it back unchanged; a copy of an older file without a stored estimate keeps the field absent (`pulse_result_for_saving`), so it is rated from its readings exactly like the original.
+
+External temperature cutoff (`automation/temp_cutoff.py`, Settings → Testing → Safety, stored as `ext_temp_cutoff_enabled`/`ext_temp_cutoff_c` with the notification settings): the DL24P only protects its own heatsink and does not act on the external probe, so during any test (also between Battery Charger steps, when logging is paused with the load on) MainWindow switches the load off after 2 consecutive valid readings at or above the limit (default 60 °C, range 50-90 °C); the load-off detection then ends and saves the test (a Pulse test records reason `temperature` via `BatteryLoadPanel.note_temperature_cutoff()`; a Battery Charger test is aborted, so its next step does not switch the load on again). Without a probe the DL24P reports a constant ~47.48 °C, hence the 50 °C minimum (stored values are clamped, `clamp_limit`): Start asks once, before anything is switched on, whether to run without temperature protection when the probe seems disconnected (also over Bluetooth, which has no external temperature; `_confirm_temp_probe`, Cancel stops the start). Software only: works while the app runs and is connected.
+
+Note: the DL24P does not draw current below about 20 mA (a 0.02 A step reads 0 A), so sweep steps should start at 0.03 A.
 
 ## Database Management
 
@@ -356,11 +381,19 @@ When debugging device communication issues:
 - Uses custom HID protocol with `55 05` header
 - Polling every 500ms for counters (0x05) and live data (0x03)
 
-**Bluetooth/Serial** (not working - see TODO.md):
-- Tested both Atorch (`FF 55` header) and PX100 (`B1 B2` header) protocols
-- Device connects but never responds to any commands or queries
-- Likely uses proprietary protocol only supported by official app
-- **Recommendation**: Use USB HID instead (fully functional)
+**Bluetooth** (`BLEDevice`, limited - the firmware offers no more):
+- Two modules: `DL24_BLE` (BLE, service FFE0, char FFE1 notify+write) and `DL24_SPP` (classic SPP, PIN 1234). Both carry the same generic Atorch meter protocol as the official "E-test" phone app; the app only uses BLE.
+- Device pushes a 36-byte DC report `FF 55 01 02 ...` every second (BLE: split over 2 notifications), parsed by `AtorchProtocol.parse_dc_report()`: V /10 (0.1 V resolution!), I mA, capacity x10 mAh, energy x10 Wh, temperature, hours only. No set value, cutoff, mode or load state.
+- Commands (`MeterCommand`): `FF 55 11 02 <cmd> 00 <3-byte value> <sum(bytes 2..8) ^ 0x44>` - 0x01/0x02/0x03 reset Wh/Ah/time, 0x21 backlight, 0x22 price, 0x31-0x34 buttons Setup/OK/+/-.
+- No set-current/cutoff/mode/on-off command. Load on/off = short press of OK/Start (0x32, toggles). Load state is inferred: current > 5 mA = on, voltage without current = off, no voltage = unknown (last state kept, no toggle when unknown). A toggle is verified after 3 s; all decisions run on the BLE event-loop thread. Long press cannot be emulated (each command = short press).
+- The backlight command 0x21 is ignored by the DL24P (verified), so no device setting is changeable over BLE.
+- On unexpected link loss `BLEDevice` reconnects every 5 s and reports via `set_connection_callback()`; MainWindow warns (status bar, notification, dialog during a test). Until reconnected only the device's own cutoff protects the battery.
+- R Load over BLE = V/I computed by `BLEDevice`; R Battery, external temperature and fan are not available (shown as n/a, greyed out in plot). Saved test config records `connection: bluetooth` and the measured average current instead of the hidden setpoint (`MainWindow._ble_test_config`).
+- Voltage cutoff is enforced in software by `BLEDevice.set_voltage_cutoff()`: load is switched off after 2 consecutive reports below the cutoff (may trigger up to ~0.1 V early due to resolution; only works while the app is connected). `set_discharge_time()` is likewise a software time limit counted from load-on.
+- GUI in BLE mode (`gui/ble_mode.py`, `set_ble_mode()` on each test panel, driven by `ControlPanel.connection_type_changed`): mode/setpoint widgets are hidden, cutoff and time limit are labelled "SW ...". Sweep tests (Battery Load, Charger Load, Battery Charger Output) need setpoint control: their tabs are disabled in BLE mode (`MainWindow._on_connection_type_changed`), and their Start is additionally blocked.
+- HID `55 05` queries get no answer over BLE or SPP. The vendor PC software is HID-only.
+- Only one BLE connection at a time: the phone app must be disconnected.
+- **Recommendation**: USB HID for tests; Bluetooth for basic monitoring and load on/off.
 
 ## External Resources
 
