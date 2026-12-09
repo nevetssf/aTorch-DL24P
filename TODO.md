@@ -57,7 +57,10 @@
 - **Next step**: Capture Bluetooth traffic from official iOS app using Apple's PacketLogger to reverse-engineer the protocol
 
 ### Display Precision vs USB Protocol Precision
-- **Issue**: Device screen shows more precision than USB protocol transmits
+- **Energy: resolved** (USB HID): computed from the device's µAh capacity counter as the sum of voltage x
+  charge step (`protocol/energy.py`), kept within 1 mWh of the device's counter. Saved tests agree with the
+  device to about 0.5 mWh (it rounds).
+- **Issue** (current, power): Device screen shows more precision than USB protocol transmits
 - **Current state**: Device transmits integer values via USB HID:
   - Current: integer mA (e.g., 49 mA, not 49.123 mA)
   - Power: integer mW (calculated from V×I)

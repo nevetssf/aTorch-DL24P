@@ -15,6 +15,7 @@ except ImportError:
     HID_AVAILABLE = False
 
 from .atorch_protocol import AtorchProtocol, DeviceStatus
+from .energy import EnergyIntegrator
 from .px100_protocol import PX100Protocol
 
 
@@ -595,6 +596,7 @@ class USBHIDDevice:
 
     def __init__(self):
         self._device = None
+        self._energy = EnergyIntegrator()  # Finer energy than the device's whole mWh
         self._running = False
         self._poll_thread: Optional[threading.Thread] = None
         self._last_status: Optional[DeviceStatus] = None
@@ -699,6 +701,7 @@ class USBHIDDevice:
             self._device.open_path(path.encode() if isinstance(path, str) else path)
             self._device.set_nonblocking(False)  # Blocking mode for reliable reads
             self._device_path = path
+            self._energy.reset()
 
             manufacturer = self._device.get_manufacturer_string() or "Unknown"
             product = self._device.get_product_string() or "Unknown"
@@ -1103,8 +1106,8 @@ class USBHIDDevice:
         ext_temp_c = ext_temp_mc / 1000.0
         fan_rpm = fan_mrpm // 1000
 
-        # Calculate energy in Wh from mWh
-        energy_wh = energy_mwh / 1000.0
+        # Energy in Wh, finer than the whole mWh the device sends (see energy.py)
+        energy_wh = self._energy.update(voltage_mv / 1000.0, capacity_uah / 1000.0, energy_mwh) / 1000.0
 
         # Debug: log the parsed values
         self._debug("PARSE", f"Counters: V={voltage_mv}mV I={current_ma}mA LoadR={load_resistance_mohm}mΩ BattR={battery_resistance_mohm}mΩ E={energy_mwh}mWh C={capacity_uah}µAh MosT={mosfet_temp_c:.1f}°C ExtT={ext_temp_c:.1f}°C Fan={fan_rpm}RPM RT={runtime_s}s LoadOn={load_on}")
