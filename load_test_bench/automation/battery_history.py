@@ -16,7 +16,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from .pulse_test import PulseEstimate, PulseResult
 from .resistance_rating import MIN_CURRENT_LEVELS, current_levels, rate_resistance, step_resistances
@@ -38,6 +38,8 @@ REACHED_MAX_FRACTION = 0.9
 REPEATABILITY_OHM = 0.010
 # 95 % interval of the fitted slope (normal approximation)
 CONFIDENCE_Z = 1.96
+# Points of a discharge curve kept for plotting (long tests have tens of thousands of readings)
+MAX_CURVE_POINTS = 600
 
 
 @dataclass
@@ -59,6 +61,7 @@ class TestRecord:
     temp_c: Optional[float] = None  # Battery temperature (external probe) while loaded
     compensated: bool = False  # capacity/resistance converted to 25 °C
     test_current_a: Optional[float] = None  # Discharge current of a CC capacity test
+    profile: bool = False  # Capacity test with a load profile (ends at the profile's peaks)
     result: str = ""  # Short text for the table
 
     @property
@@ -162,6 +165,7 @@ def record_from_data(data: dict, path: Path) -> Optional[TestRecord]:
         record.test_current_a = _number(config.get("value"))
     if test_type == "battery_capacity" and config.get("profile"):
         # Runtime with a device's consumption: it ends at the profile's peaks, not a state of health
+        record.profile = True
         capacity = _number(summary.get("final_capacity_mah"))
         record.result = (f"load profile: {capacity:.0f} mAh" if capacity else "load profile")
     elif test_type == "battery_capacity":
@@ -339,3 +343,27 @@ def summarize(serial: str, records: List[TestRecord]) -> BatterySummary:
                           resistances[0].resistance_mohm if resistances else None,
                           resistances[-1].resistance_ci_mohm if resistances else None,
                           resistances[0].resistance_ci_mohm if resistances else None)
+
+
+def discharge_curve(path, max_points: int = MAX_CURVE_POINTS) -> List[Tuple[float, float]]:
+    """(capacity mAh, voltage V) of a capacity test's loaded readings, thinned to about max_points
+    (the last point, at the cutoff, is always kept). Empty for an unreadable file."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    readings = data.get("readings") if isinstance(data, dict) else None
+    if not isinstance(readings, list):
+        return []
+    points = []
+    for r in readings:
+        if not isinstance(r, dict) or (_number(r.get("current_a")) or 0) <= LOADED_CURRENT_A:
+            continue
+        capacity, voltage = _number(r.get("capacity_mah")), _number(r.get("voltage_v"))
+        if capacity is not None and voltage is not None:
+            points.append((capacity, voltage))
+    if len(points) > max_points > 1:
+        step = len(points) / (max_points - 1)
+        points = [points[int(i * step)] for i in range(max_points - 1)] + [points[-1]]
+    return points

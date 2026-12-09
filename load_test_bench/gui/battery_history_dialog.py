@@ -11,17 +11,19 @@ from PySide6.QtCore import QMarginsF, QUrl, Qt, Signal
 from PySide6.QtGui import QImage, QPageLayout, QPageSize, QPdfWriter, QTextDocument
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox,
-    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QPushButton, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..automation.battery_report import Report, build_report, default_file_name, save_html
 
 from ..automation.battery_history import (
     REPEATABILITY_OHM,
-    END_OF_LIFE_SOH, TestRecord, group_by_battery, load_records, summarize,
+    END_OF_LIFE_SOH, TestRecord, discharge_curve, group_by_battery, load_records, summarize,
 )
 
 TEST_NAMES = {"battery_capacity": "Capacity", "battery_load": "Load"}
+# Discharge curves shown at most (the latest ones), so the plot stays readable
+MAX_CURVES = 12
 
 
 class DateTimeAxis(pg.AxisItem):
@@ -69,6 +71,7 @@ class BatteryHistoryDialog(QDialog):
     test_selected = Signal(str, str)  # file path, test_panel_type
     _loaded = Signal(int, object, object)  # generation, records, serial to show
     _report_built = Signal(str, object)  # path, Report or the exception
+    _curves_loaded = Signal(int, object)  # generation, [(record, curve)]
     report_saved = Signal(str)
     report_failed = Signal(str)
 
@@ -84,6 +87,10 @@ class BatteryHistoryDialog(QDialog):
         self.last_report_path = None
         self._loaded.connect(self._on_loaded)
         self._report_built.connect(self._on_report_built)
+        self._curve_generation = 0
+        self.loading_curves = False
+        self._curve_cache: Dict[str, tuple] = {}  # Path -> (mtime, size, curve)
+        self._curves_loaded.connect(self._on_curves_loaded)
 
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
@@ -115,12 +122,27 @@ class BatteryHistoryDialog(QDialog):
         self.table.cellDoubleClicked.connect(self._on_double_click)
         layout.addWidget(self.table, 1)
 
-        plots = QHBoxLayout()
+        self.plot_tabs = QTabWidget()
+        trends = QWidget()
+        plots = QHBoxLayout(trends)
+        plots.setContentsMargins(0, 0, 0, 0)
         self.soh_plot = self._make_plot("State of health", "%")
         self.resistance_plot = self._make_plot("Resistance (incl. leads)", "mΩ")
         plots.addWidget(self.soh_plot)
         plots.addWidget(self.resistance_plot)
-        layout.addLayout(plots, 1)
+        self.plot_tabs.addTab(trends, "Trends")
+        self.curves_plot = pg.PlotWidget()
+        self.curves_plot.setTitle("Discharge curves")
+        self.curves_plot.setLabel("bottom", "Capacity (mAh)")  # No SI prefix: "kmAh" reads badly
+        self.curves_plot.setLabel("left", "Voltage (V)")
+        self.curves_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.curves_plot.setMinimumHeight(180)
+        self.curves_plot.setToolTip(
+            "Capacity tests of this battery, older ones darker. A curve ending at less capacity = lost "
+            "capacity; a lower voltage at the same capacity = higher resistance. Curves of different "
+            "currents (in the legend) are not directly comparable; dashed = ended before the cutoff.")
+        self.plot_tabs.addTab(self.curves_plot, "Discharge curves")
+        layout.addWidget(self.plot_tabs, 1)
 
         note = QLabel(
             "Tests are assigned to a battery by the Serial Number in Battery Info. State of health = "
@@ -218,6 +240,84 @@ class BatteryHistoryDialog(QDialog):
         self._plot(self.resistance_plot, [(r.date.timestamp(), r.resistance_mohm) for r in measured],
                    errors=[r.resistance_ci_mohm or 0.0 for r in measured],
                    tips=[r.resistance_tip() for r in measured])
+        self._load_curves(records)
+
+    def _load_curves(self, records: List[TestRecord]) -> None:
+        """Read the discharge curves of the battery's capacity tests in a worker thread (whole files)."""
+        self._curve_generation += 1
+        generation = self._curve_generation
+        tests = [r for r in records if r.test_type == "battery_capacity" and not r.profile][-MAX_CURVES:]
+        self.curves_plot.clear()
+        if not tests:
+            self.loading_curves = False
+            self._show_no_curves("No capacity test")
+            return
+        self.loading_curves = True
+        cache = self._curve_cache
+
+        def work():
+            result = []
+            for record in tests:
+                try:
+                    stat = Path(record.path).stat()
+                    key = (stat.st_mtime, stat.st_size)
+                    cached = cache.get(record.path)
+                    if cached is not None and cached[0] == key:
+                        curve = cached[1]
+                    else:
+                        curve = discharge_curve(record.path)
+                        cache[record.path] = (key, curve)
+                except Exception as e:  # A broken file must not stop the others
+                    print(f"Battery History curve: {e}")
+                    curve = []
+                if len(curve) >= 2:
+                    result.append((record, curve))
+            try:
+                self._curves_loaded.emit(generation, result)
+            except RuntimeError:
+                pass  # Dialog deleted meanwhile
+
+        threading.Thread(target=work, daemon=True, name="battery-curves").start()
+
+    def _on_curves_loaded(self, generation: int, curves) -> None:
+        if generation != self._curve_generation:
+            return  # Another battery is shown now
+        self.loading_curves = False
+        plot = self.curves_plot
+        plot.clear()
+        if not curves:
+            self._show_no_curves("No readings")
+            return
+        item = plot.getPlotItem()
+        item.showAxis("bottom")
+        item.showAxis("left")
+        if item.legend is None:
+            plot.addLegend(offset=(10, -10))  # Bottom left: empty below the curves
+        item.legend.clear()
+        colormap = pg.colormap.get("viridis")
+        for i, (record, curve) in enumerate(curves):
+            # Oldest dark, newest bright: the ageing reads from dark to bright
+            color = colormap.map(0.15 + 0.85 * i / max(1, len(curves) - 1), mode="qcolor")
+            complete = record.capacity_mah is not None
+            label = record.date.strftime("%Y-%m-%d")
+            if record.test_current_a:
+                label += f", {record.test_current_a:g} A"
+            if not complete:
+                label += " (no cutoff)"
+            xs, ys = zip(*curve)
+            plot.plot(list(xs), list(ys), name=label,
+                      pen=pg.mkPen(color, width=2, style=Qt.SolidLine if complete else Qt.DashLine))
+        plot.enableAutoRange()
+
+    def _show_no_curves(self, text: str) -> None:
+        item = self.curves_plot.getPlotItem()
+        if item.legend is not None:
+            item.legend.clear()
+        label = pg.TextItem(text, anchor=(0.5, 0.5), color="gray")
+        self.curves_plot.addItem(label)
+        label.setPos(0.5, 0.5)
+        self.curves_plot.setXRange(0, 1)
+        self.curves_plot.setYRange(0, 1)
 
     @staticmethod
     def _plot(plot: pg.PlotWidget, points, limit: Optional[float] = None,

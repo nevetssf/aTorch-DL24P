@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from .battery_history import END_OF_LIFE_SOH, TestRecord, _dict, _number, summarize
+from .battery_history import END_OF_LIFE_SOH, TestRecord, _dict, discharge_curve, summarize
 
 TEST_NAMES = {"battery_capacity": "Capacity", "battery_load": "Load"}
 
@@ -79,12 +79,7 @@ def _read(path: str) -> dict:
 
 def _discharge_curve(record: TestRecord):
     """(capacity mAh, voltage V) of a capacity test's loaded readings."""
-    readings = _read(record.path).get("readings")
-    if not isinstance(readings, list):
-        return []
-    points = [(_number(r.get("capacity_mah")), _number(r.get("voltage_v"))) for r in readings
-              if isinstance(r, dict) and (_number(r.get("current_a")) or 0) > 0.01]
-    return [(c, v) for c, v in points if c is not None and v is not None]
+    return discharge_curve(record.path)
 
 
 def _row(cells: List[str], header: bool = False) -> str:

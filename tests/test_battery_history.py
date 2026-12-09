@@ -229,3 +229,51 @@ def test_resistance_uncertainty_and_significant_change(tmp_path):
     sweep("3", 0.180)
     records = group_by_battery(load_records(tmp_path))["B9"]
     assert "+27 % since the first sweep" in summarize("B9", records).text()
+
+
+def curve_test(serial, start, capacity, profile=False):
+    data = capacity_test(serial, start, capacity, 3.02)
+    data["test_config"].update({"discharge_type": "Current", "value": 0.5})
+    if profile:
+        data["test_config"]["profile"] = {"file": "car.csv", "segments": [[2, 3.5]]}
+    data["readings"] = ([{"voltage_v": 4.1 - k * 0.00109, "current_a": 0.5, "capacity_mah": k * capacity / 1000}
+                         for k in range(1001)] + [{"voltage_v": 3.3, "current_a": 0.0, "capacity_mah": capacity}])
+    return data
+
+
+def test_discharge_curve_is_thinned_and_keeps_the_end(tmp_path):
+    from load_test_bench.automation.battery_history import discharge_curve
+    path = tmp_path / "a.json"
+    path.write_text(json.dumps(curve_test("B1", "2026-01-10T10:00:00", 2400)))
+    curve = discharge_curve(path, max_points=100)
+    assert len(curve) == 100 and curve[0] == (0.0, 4.1) and curve[-1] == pytest.approx((2400, 3.01))
+    assert len(discharge_curve(path)) == 600  # Rest reading (no current) left out
+    (tmp_path / "bad.json").write_text("{")
+    assert discharge_curve(tmp_path / "bad.json") == [] and discharge_curve(tmp_path / "missing.json") == []
+
+
+def test_dialog_overlays_the_discharge_curves(app, tmp_path):
+    import time
+    from load_test_bench.gui.battery_history_dialog import BatteryHistoryDialog
+    for name, data in {"a.json": curve_test("B1", "2026-01-10T10:00:00", 2400),
+                       "b.json": curve_test("B1", "2026-06-10T10:00:00", 2200),
+                       "c.json": curve_test("B1", "2026-07-10T10:00:00", 2000, profile=True),
+                       "d.json": curve_test("B2", "2026-07-10T10:00:00", 1000)}.items():
+        (tmp_path / name).write_text(json.dumps(data))
+    dialog = BatteryHistoryDialog(tmp_path, "B1")
+    wait_loaded(app, dialog)
+    deadline = time.monotonic() + 5
+    while dialog.loading_curves and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    curves = dialog.curves_plot.getPlotItem().listDataItems()
+    # Both capacity tests, oldest first; the load profile is left out
+    assert [c.name() for c in curves] == ["2026-01-10, 0.5 A", "2026-06-10, 0.5 A"]
+    assert max(curves[0].getData()[0]) == pytest.approx(2400)
+    # Another battery replaces the curves
+    dialog.battery_combo.setCurrentIndex(dialog.battery_combo.findData("B2"))
+    deadline = time.monotonic() + 5
+    while dialog.loading_curves and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    assert [c.name() for c in dialog.curves_plot.getPlotItem().listDataItems()] == ["2026-07-10, 0.5 A"]
