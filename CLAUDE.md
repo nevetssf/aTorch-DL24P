@@ -189,7 +189,7 @@ Profiles saved as JSON in `profiles/` directory.
 ## Known Protocol Details
 
 - Temperatures from device are in milli-°C (divide by 1000)
-- Energy is in mWh at offset 20 of counters response
+- Energy is in mWh at offset 20 of counters response (whole mWh); capacity at offset 24 in µAh. `USBHIDDevice` reports a finer energy: the sum of voltage x charge step over the capacity counter (`protocol/energy.py`, `EnergyIntegrator`, reset on connect and when the counters drop), kept within 1 mWh of the device's value
 - Load on/off flag at byte 48 of counters payload
 - Query commands must NOT include extra data bytes (breaks checksum)
 

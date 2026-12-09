@@ -58,7 +58,7 @@ def export_csv(session: TestSession, path: Union[str, Path]) -> None:
                 f"{reading.voltage_v:.3f}",
                 f"{reading.current_a:.4f}",
                 f"{reading.power_w:.2f}",
-                f"{reading.energy_wh:.4f}",
+                f"{reading.energy_wh:.6f}",
                 f"{reading.capacity_mah:.1f}",
                 reading.mosfet_temp_c,
                 reading.ext_temp_c,
