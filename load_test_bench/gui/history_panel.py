@@ -31,6 +31,7 @@ class HistoryPanel(QWidget):
     """Panel for browsing historical test data from JSON files."""
 
     json_file_selected = Signal(str, str)  # Emits (file_path, test_panel_type) when a file is clicked
+    battery_history_requested = Signal(str)  # Serial number of the selected test's battery ("" = none)
 
     # Map test panel types to friendly names
     PANEL_TYPE_NAMES = {
@@ -39,6 +40,7 @@ class HistoryPanel(QWidget):
         "battery_charger": "Battery Charger",
         "charger": "Charger Load",
         "power_bank": "Power Bank Capacity",
+        "monitor": "Monitor",
     }
 
     # Column indices
@@ -95,6 +97,14 @@ class HistoryPanel(QWidget):
         self.restore_btn = QPushButton("Restore...")
         self.restore_btn.clicked.connect(self._on_restore)
         top_layout.addWidget(self.restore_btn)
+
+        top_layout.addSpacing(20)
+
+        self.battery_history_btn = QPushButton("Battery History")
+        self.battery_history_btn.setToolTip(
+            "All saved tests of the selected test's battery (by Serial Number): capacity and resistance over time")
+        self.battery_history_btn.clicked.connect(self._on_battery_history)
+        top_layout.addWidget(self.battery_history_btn)
 
         top_layout.addStretch()
 
@@ -459,20 +469,44 @@ class HistoryPanel(QWidget):
         max_v = max(ends) if ends else 0
         return f"{min_v:.2f} \u2013 {max_v:.2f} V"
 
+    def _on_battery_history(self) -> None:
+        """Battery History of the selected test's battery (the first battery if no test is selected)."""
+        serial = ""
+        file_info = self._file_info_at(self.table.currentRow())
+        if file_info is not None:
+            try:
+                with open(file_info["path"]) as f:
+                    info = json.load(f).get("battery_info") or {}
+                serial = str(info.get("serial_number") or "").strip()
+            except (OSError, ValueError, AttributeError):
+                pass
+            if not serial:
+                # Do not show another battery's history as if it were this one
+                QMessageBox.information(
+                    self, "Battery History",
+                    "The selected test has no Serial Number, so it cannot be assigned to a battery.\n\n"
+                    "Enter a Serial Number in Battery Info (e.g. a label on the battery) for its next tests.")
+                return
+        self.battery_history_requested.emit(serial)
+
+    def _file_info_at(self, row: int) -> Optional[dict]:
+        """File of a table row. The table can be sorted, so the row is not an index into _visible_files."""
+        item = self.table.item(row, self.COL_FILENAME) if row >= 0 else None
+        path = item.data(Qt.UserRole) if item is not None else None
+        return next((f for f in self._visible_files if f["path"] == path), None)
+
     @Slot(int, int)
     def _on_cell_clicked(self, row: int, column: int) -> None:
         """Handle cell click."""
+        file_info = self._file_info_at(row)
+        if file_info is None:
+            return
         if column == self.COL_FILENAME:
             # Load test data
-            if 0 <= row < len(self._visible_files):
-                file_info = self._visible_files[row]
-                file_path = file_info["path"]
-                test_panel_type = file_info["test_panel_type"]
-                self.json_file_selected.emit(file_path, test_panel_type)
+            self.json_file_selected.emit(file_info["path"], file_info["test_panel_type"])
         elif column == self.COL_VIEW:
             # Open JSON file in system text viewer
-            if 0 <= row < len(self._visible_files):
-                self._open_in_viewer(self._visible_files[row]["path"])
+            self._open_in_viewer(file_info["path"])
 
     def _open_in_viewer(self, file_path: str) -> None:
         """Open a JSON file in the system's default text editor."""
@@ -511,8 +545,9 @@ class HistoryPanel(QWidget):
         # Get file info for selected rows
         files_to_delete = []
         for row in rows_to_delete:
-            if 0 <= row < len(self._visible_files):
-                files_to_delete.append(self._visible_files[row])
+            file_info = self._file_info_at(row)
+            if file_info is not None:
+                files_to_delete.append(file_info)
 
         if not files_to_delete:
             return
@@ -671,9 +706,9 @@ class HistoryPanel(QWidget):
         # If exactly one file is selected, highlight it; otherwise just open folder
         selected_file = None
         if len(selected_rows) == 1:
-            row = selected_rows[0]
-            if 0 <= row < len(self._visible_files):
-                selected_file = self._visible_files[row]["path"]
+            file_info = self._file_info_at(selected_rows[0])
+            if file_info is not None:
+                selected_file = file_info["path"]
 
         try:
             system = platform.system()
